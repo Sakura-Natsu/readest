@@ -159,3 +159,13 @@ it('drops Data Sync from Advanced Settings, now Sync Settings under Account', ()
   expect(screen.getByText('Advanced Settings')).toBeTruthy();
   expect(screen.queryByText('Data Sync')).toBeNull();
 });
+
+it('hides Upgrade to Readest Premium in self-hosted mode', () => {
+  vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED', 'true');
+  try {
+    render(<SettingsMenu onPullLibrary={vi.fn()} setIsDropdownOpen={mocks.setIsDropdownOpen} />);
+    expect(screen.queryByText('Upgrade to Readest Premium')).toBeNull();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});

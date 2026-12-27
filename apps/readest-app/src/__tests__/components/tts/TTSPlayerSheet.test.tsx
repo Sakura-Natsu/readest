@@ -1009,6 +1009,22 @@ describe('TTSPlayerSheet', () => {
     expect(screen.queryByText('chapters-view')).toBeNull();
   });
 
+  test('offline audio row: a signed-out self-hosted user has no badge and opens chapters view', () => {
+    vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED', 'true');
+    try {
+      mockAuth.user = null;
+      mockQuota.userProfilePlan = undefined;
+      const props = makeProps({ downloads: makeDownloads() });
+      render(<TTSPlayerSheet {...props} />);
+      expect(screen.queryByText('Premium')).toBeNull();
+      fireEvent.click(screen.getByLabelText('Offline Audio'));
+      expect(screen.getByText('chapters-view')).toBeTruthy();
+      expect(routerPush).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   // Books with recorded narration (EPUB 3 Media Overlays) surface the narrator
   // as a voice; there is nothing to pre-download while it is selected.
   const narrationGroups = [
