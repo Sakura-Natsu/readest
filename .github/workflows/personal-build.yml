@@ -94,8 +94,12 @@ jobs:
       - name: Stage NSIS installer
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist-personal
-          cp target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe dist-personal/
+          for f in target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe; do
+            cp "$f" "dist-personal/Readest-Personal_${VERSION}_x64-setup.exe"
+            break
+          done
 
       - name: Build Windows x64 portable binary
         shell: bash
@@ -109,7 +113,7 @@ jobs:
       - name: Stage portable binary
         shell: bash
         run: |
-          cp target/x86_64-pc-windows-msvc/release/readest.exe "dist-personal/Readest_${VERSION}_x64-selfhosted-portable.exe"
+          cp target/x86_64-pc-windows-msvc/release/readest.exe "dist-personal/Readest-Personal_${VERSION}_x64-portable.exe"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -192,6 +196,17 @@ jobs:
           pnpm tauri icon ../../data/icons/readest-book.png
           git checkout -- src-tauri/gen/android
 
+          # Give the personal APK a distinct launcher label so it sits cleanly
+          # alongside official Readest (applicationId is com.bilingify.readest.personal).
+          cat <<'EOF' > src-tauri/gen/android/app/src/main/res/values/strings.xml
+          <resources>
+              <string name="app_name">Readest Personal</string>
+              <string name="title_activity_main">Readest Personal</string>
+              <string name="main_activity_title">Readest Personal</string>
+              <string name="custom_url_scheme">com.bilingify.readest.personal</string>
+          </resources>
+          EOF
+
           # Use repository signing secrets if configured; otherwise generate an
           # ephemeral self-signed keystore so the release APK is directly installable.
           # Tip: configure ANDROID_KEY_BASE64 / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD
@@ -221,7 +236,7 @@ jobs:
           pnpm tauri android build -t aarch64
           mkdir -p ../../dist-personal
           cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk \
-            "../../dist-personal/Readest_${VERSION}_arm64-selfhosted.apk"
+            "../../dist-personal/Readest-Personal_${VERSION}_arm64.apk"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

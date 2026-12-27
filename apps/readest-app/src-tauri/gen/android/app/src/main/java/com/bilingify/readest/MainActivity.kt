@@ -412,8 +412,8 @@ class MainActivity : TauriActivity(), KeyDownInterceptor, LaunchPlaceholderHost 
     // task of an alias that is disabled, and the launcher starts Readest through one.
     private fun syncEinkLauncherAlias() {
         val pkg = packageName
-        val defaultAlias = ComponentName(pkg, "$pkg.LauncherDefault")
-        val einkAlias = ComponentName(pkg, "$pkg.LauncherEink")
+        val defaultAlias = ComponentName(pkg, "com.bilingify.readest.LauncherDefault")
+        val einkAlias = ComponentName(pkg, "com.bilingify.readest.LauncherEink")
         val wantEink = isEinkDevice()
         try {
             val pm = packageManager

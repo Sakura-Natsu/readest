@@ -1,4 +1,6 @@
 {
+  "productName": "Readest Personal",
+  "identifier": "com.bilingify.readest.personal",
   "bundle": {
     "createUpdaterArtifacts": false
   }
