@@ -51,6 +51,17 @@ export class SpeechSynthesisFatalError extends Error {
   }
 }
 
+// A rate-limit refusal (HTTP 429) carrying how long to back off before retrying.
+// Still a transient Error (not Permanent or Fatal), so retries respect Retry-After.
+export class SpeechSynthesisRateLimitError extends Error {
+  readonly retryAfterMs: number;
+  constructor(message: string, retryAfterMs: number, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'SpeechSynthesisRateLimitError';
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
 // The fatal error's message when the daily synthesis quota is used up.
 export const DAILY_QUOTA_EXCEEDED = 'DAILY_QUOTA_EXCEEDED';
 

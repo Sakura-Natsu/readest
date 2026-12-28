@@ -48,6 +48,7 @@ export const useSpeakerSearch = (
     ReturnType<typeof useTTSControl>,
     'ttsLang' | 'handleListDialogue' | 'handleGetVoices' | 'handleGetVoiceId'
   >,
+  autoDetect = false,
 ): SpeakerSearch | undefined => {
   const _ = useTranslation();
   const { envConfig, appService } = useEnv();
@@ -58,6 +59,7 @@ export const useSpeakerSearch = (
   // What it found in a chapter is about the one it was asked for.
   const [status, setStatus] = useState<{ scope: Scope; section: number; text: string }>();
   const runningRef = useRef<AbortController | null>(null);
+  const autoCheckedRef = useRef<Set<string>>(new Set());
   useEffect(() => () => runningRef.current?.abort(), []);
 
   // Shows the service chosen here at once.
@@ -68,6 +70,39 @@ export const useSpeakerSearch = (
   useEffect(() => {
     if (!canRun) runningRef.current?.abort();
   }, [canRun]);
+
+  // Optional AI Character Voices mode (off by default): when enabled in TTS
+  // Settings, automatically identifies speakers for the active chapter if it
+  // has not been analyzed yet.
+  useEffect(() => {
+    if (!autoDetect || !canRun || !appService || section === null || runningRef.current) return;
+    const data = useBookDataStore.getState().getBookData(bookKey);
+    const book = data?.book;
+    if (!book) return;
+    const checkKey = `${book.hash}:${section}:${ai.id}`;
+    if (autoCheckedRef.current.has(checkKey)) return;
+    autoCheckedRef.current.add(checkKey);
+    let cancelled = false;
+    void (async () => {
+      try {
+        const paragraphs = await tts.handleListDialogue(section);
+        if (cancelled || !paragraphs || !paragraphs.some((p) => p.quotes.length > 0)) return;
+        const { isSearched } = await import('@/services/tts/speakers');
+        const known = await loadSpeakers(appService, book.hash);
+        const characters =
+          useReaderStore.getState().getViewSettings(bookKey)?.ttsRoles?.characters ?? [];
+        if (cancelled || isSearched(paragraphs, characters, known[section])) return;
+        if (!runningRef.current) void run('chapter');
+      } catch (err) {
+        console.warn('[TTS] Auto speaker detection check failed:', err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoDetect, canRun, appService, bookKey, section, ai?.id]);
+
   if (!ai || !appService || section === null) return;
 
   const getRoles = () => useReaderStore.getState().getViewSettings(bookKey)?.ttsRoles;
@@ -150,6 +185,7 @@ export const useSpeakerSearch = (
       if (signal.aborted) setStatus(undefined);
       else say(_(err instanceof Error ? err.message : String(err)));
     } finally {
+      if (runningRef.current === controller) runningRef.current = null;
       setRunning(null);
     }
   };

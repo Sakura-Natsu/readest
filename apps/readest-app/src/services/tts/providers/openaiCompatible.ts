@@ -15,6 +15,7 @@ import {
   type SpeechProvider,
   SpeechSynthesisFatalError,
   SpeechSynthesisPermanentError,
+  SpeechSynthesisRateLimitError,
   type SpeechSynthesisRequest,
   type SpeechSynthesisResult,
 } from './types';
@@ -85,6 +86,70 @@ export const isElevenLabsService = (service: Pick<CustomTTSService, 'baseUrl'>):
   }
 };
 
+// Vercel AI Gateway serves TTS on /v4/ai/speech-model with explicit protocol
+// and model-id headers, returning JSON `{ audio: "<base64>" }`.
+export const isVercelGatewayService = (service: Pick<CustomTTSService, 'baseUrl'>): boolean => {
+  try {
+    return /(^|\.)ai-gateway\.vercel\.sh$/.test(new URL(service.baseUrl).hostname);
+  } catch {
+    return false;
+  }
+};
+
+const isVercelFishModel = (service: Pick<CustomTTSService, 'baseUrl' | 'model'>): boolean =>
+  isVercelGatewayService(service) && /^fish-audio\//i.test(service.model.trim());
+
+// Splits a single or multi-key apiKey field (newline, comma, or semicolon
+// separated) into deduplicated non-empty keys for round-robin rotation.
+export const parseApiKeys = (raw?: string): string[] => {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const part of raw.split(/[\r\n,;]+/)) {
+    const key = part.trim();
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      keys.push(key);
+    }
+  }
+  return keys;
+};
+
+const DEFAULT_RATE_LIMIT_RETRY_MS = 15_000;
+const MIN_RATE_LIMIT_RETRY_MS = 1_000;
+const MAX_RATE_LIMIT_RETRY_MS = 65_000;
+const DEAD_KEY_COOLDOWN_MS = 10 * 60_000;
+
+const clampRetryMs = (ms: number) =>
+  Math.min(Math.max(Math.ceil(ms), MIN_RATE_LIMIT_RETRY_MS), MAX_RATE_LIMIT_RETRY_MS);
+
+// Parses Retry-After header or "Retry after 22s" in gateway error messages.
+export const parseRetryAfterMs = (res: Response, detail: string): number => {
+  const header = res.headers.get('retry-after')?.trim();
+  if (header) {
+    const secs = Number(header);
+    if (Number.isFinite(secs) && secs > 0) return clampRetryMs(secs * 1000);
+    const dateMs = Date.parse(header) - Date.now();
+    if (Number.isFinite(dateMs) && dateMs > 0) return clampRetryMs(dateMs);
+  }
+  const match = detail.match(/retry\s+after\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)?/i);
+  if (match) {
+    const value = Number(match[1]);
+    if (Number.isFinite(value) && value > 0) {
+      const unit = match[2]?.toLowerCase();
+      return clampRetryMs(unit === 'ms' ? value : value * 1000);
+    }
+  }
+  return DEFAULT_RATE_LIMIT_RETRY_MS;
+};
+
+interface KeyPoolState {
+  signature: string;
+  nextIndex: number;
+  cooldownUntil: Map<string, number>;
+  deadUntil: Map<string, number>;
+}
+
 // Statuses that no later request can get past (bad key, wrong URL or model).
 const FATAL_STATUSES = new Set([401, 403, 404]);
 // Statuses worth retrying; any other 4xx is about this sentence.
@@ -96,13 +161,16 @@ export const customVoiceId = (serviceId: string, voice: string) => `${serviceId}
 const endpoint = (service: CustomTTSService, path: string) =>
   `${service.baseUrl.replace(/(\/audio\/(speech|voices))?\/*$/, '')}${path}`;
 
-// MiMo's, Fish's and ElevenLabs' endpoints are known, so the path typed into
-// their base URL is ignored. ElevenLabs names the voice in the path.
+// MiMo's, Fish's, ElevenLabs' and Vercel AI Gateway's endpoints are known, so
+// the path typed into their base URL is ignored. ElevenLabs names the voice in the path.
 export const speechEndpoint = (service: CustomTTSService, voice = '{voice_id}') => {
   if (isMiMoService(service)) return new URL('/v1/chat/completions', service.baseUrl).href;
   if (isFishService(service)) return new URL('/v1/tts/stream/with-timestamp', service.baseUrl).href;
   if (isElevenLabsService(service)) {
     return `${new URL(service.baseUrl).origin}/v1/text-to-speech/${voice}/with-timestamps`;
+  }
+  if (isVercelGatewayService(service)) {
+    return new URL('/v4/ai/speech-model', service.baseUrl).href;
   }
   return endpoint(service, '/audio/speech');
 };
@@ -113,12 +181,18 @@ const voicesEndpoint = (service: CustomTTSService) =>
     : endpoint(service, '/audio/voices');
 
 // ElevenLabs refuses its key as a bearer token.
-const authHeaders = (service: CustomTTSService): Record<string, string> =>
-  !service.apiKey
+const authHeadersForKey = (
+  service: Pick<CustomTTSService, 'baseUrl'>,
+  apiKey?: string,
+): Record<string, string> =>
+  !apiKey
     ? {}
     : isElevenLabsService(service)
-      ? { 'xi-api-key': service.apiKey }
-      : { Authorization: `Bearer ${service.apiKey}` };
+      ? { 'xi-api-key': apiKey }
+      : { Authorization: `Bearer ${apiKey}` };
+
+const authHeaders = (service: CustomTTSService): Record<string, string> =>
+  authHeadersForKey(service, parseApiKeys(service.apiKey)[0]);
 
 interface ListedVoice {
   /** The voice sent to the service. */
@@ -257,6 +331,16 @@ const decodeMiMoAudio = async (res: Response): Promise<ArrayBuffer> => {
   const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
   if (!bytes.length) throw new Error('MiMo returned no audio data');
   return bytes.buffer;
+};
+
+// Vercel AI Gateway /v4/ai/speech-model returns `{ audio: "<base64>" }`.
+const decodeVercelGatewayAudio = async (res: Response): Promise<ArrayBuffer> => {
+  const body = (await res.json()) as { audio?: unknown };
+  const data = body.audio;
+  const binary = atob(typeof data === 'string' ? data : '');
+  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+  if (!bytes.length) throw new Error('Vercel AI Gateway returned no audio data');
+  return unwrapNestedWav(bytes.buffer);
 };
 
 const TICKS_PER_SECOND = 10_000_000;
@@ -403,13 +487,95 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
   // opening), so a timeout as Read Aloud starts doesn't leave OpenAI's voices
   // standing in for the whole session.
   #lists = new Map<string, ListedVoice[]>();
+  // Per-service round-robin cursor and cooldown state for multi-key pools.
+  #keyPools = new Map<string, KeyPoolState>();
+
+  #getKeyPool(serviceId: string, keys: string[]): KeyPoolState {
+    const signature = keys.join('\u0000');
+    const existing = this.#keyPools.get(serviceId);
+    if (existing && existing.signature === signature) return existing;
+    const pool: KeyPoolState = {
+      signature,
+      nextIndex: 0,
+      cooldownUntil: new Map(),
+      deadUntil: new Map(),
+    };
+    this.#keyPools.set(serviceId, pool);
+    return pool;
+  }
+
+  // Returns candidate keys for one synthesis call in round-robin order,
+  // skipping keys currently in cooldown or marked dead.
+  #orderedKeys(
+    serviceId: string,
+    keys: string[],
+    now: number,
+  ): {
+    candidates: string[];
+    earliestCooldownMs: number | null;
+    allDead: boolean;
+  } {
+    if (keys.length <= 1) {
+      return { candidates: keys.length ? keys : [''], earliestCooldownMs: null, allDead: false };
+    }
+    const pool = this.#getKeyPool(serviceId, keys);
+    const ordered: string[] = [];
+    let earliestCooldown: number | null = null;
+    let aliveCount = 0;
+    for (let offset = 0; offset < keys.length; offset++) {
+      const idx = (pool.nextIndex + offset) % keys.length;
+      const key = keys[idx]!;
+      const deadUntil = pool.deadUntil.get(key) ?? 0;
+      if (deadUntil > now) continue;
+      aliveCount++;
+      const cooldownUntil = pool.cooldownUntil.get(key) ?? 0;
+      if (cooldownUntil > now) {
+        earliestCooldown =
+          earliestCooldown === null ? cooldownUntil : Math.min(earliestCooldown, cooldownUntil);
+        continue;
+      }
+      ordered.push(key);
+    }
+    if (ordered.length > 0) {
+      const firstIdx = keys.indexOf(ordered[0]!);
+      pool.nextIndex = (firstIdx + 1) % keys.length;
+    } else if (aliveCount > 0) {
+      // Every live key is cooling down; advance the cursor so the next retry
+      // doesn't stick on the same key.
+      pool.nextIndex = (pool.nextIndex + 1) % keys.length;
+    }
+    return {
+      candidates: ordered,
+      earliestCooldownMs: earliestCooldown !== null ? Math.max(earliestCooldown - now, 1000) : null,
+      allDead: aliveCount === 0,
+    };
+  }
+
+  // Whether a voice id belongs to a service that benefits from paragraph
+  // batching by default (e.g. Vercel AI Gateway with low RPM limits and no
+  // word-level timestamps).
+  prefersParagraphBatching(voiceId: string): boolean {
+    const resolved = this.#resolve(voiceId);
+    return !!resolved && isVercelGatewayService(resolved.service);
+  }
 
   // The voices a service offers: the names typed for it, else the list it gives.
   async #serviceVoices(service: CustomTTSService): Promise<ListedVoice[]> {
-    const typed = service.voices?.split(',').flatMap((name) => name.trim() || []);
-    if (typed?.length) return typed.map((name) => ({ name }));
+    const typed = service.voices?.split(',').flatMap((entry) => {
+      const trimmed = entry.trim();
+      if (!trimmed) return [];
+      const eq = trimmed.indexOf('=');
+      if (eq > 0) {
+        const id = trimmed.slice(0, eq).trim();
+        const label = trimmed.slice(eq + 1).trim();
+        if (id) return [{ name: id, ...(label && { label }) }];
+      }
+      return [{ name: trimmed }];
+    });
+    if (typed?.length) return typed;
     if (isMiMoService(service)) return MIMO_VOICES;
-    if (isFishService(service)) return FISH_VOICES;
+    if (isFishService(service) || isVercelFishModel(service)) return FISH_VOICES;
+    if (isVercelGatewayService(service)) return STANDARD_VOICES;
     const key = `${service.id} ${service.baseUrl}`;
     const known = this.#lists.get(key);
     if (known) return known;
@@ -478,20 +644,52 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     const isMiMo = isMiMoService(service);
     const isFish = isFishService(service);
     const isElevenLabs = isElevenLabsService(service);
-    // Follow the caller's signal only while the request is in flight: tauriFetch
-    // rejects unhandled when a finished request is aborted.
-    const controller = new AbortController();
-    const onAbort = () => controller.abort();
-    signal.addEventListener('abort', onAbort, { once: true });
-    try {
-      const body = isMiMo
+    const isVercelGateway = isVercelGatewayService(service);
+    const keys = parseApiKeys(service.apiKey);
+    const hasKeyPool = keys.length > 1;
+    const pool = hasKeyPool ? this.#getKeyPool(service.id, keys) : null;
+    const now = Date.now();
+    const { candidates, earliestCooldownMs, allDead } = this.#orderedKeys(service.id, keys, now);
+    if (hasKeyPool && allDead) {
+      throw new SpeechSynthesisFatalError(
+        `${service.name}: All configured API keys failed authentication`,
+      );
+    }
+    if (hasKeyPool && candidates.length === 0) {
+      const waitMs = earliestCooldownMs ?? DEFAULT_RATE_LIMIT_RETRY_MS;
+      throw new SpeechSynthesisRateLimitError(
+        `${service.name}: All API keys rate-limited; retry after ${Math.ceil(waitMs / 1000)}s`,
+        waitMs,
+      );
+    }
+
+    // Fish and ElevenLabs take text in square brackets as a direction for the
+    // voice (`[whispers]`) and a word or two in angle brackets as markup
+    // (`<break/>`), but in a book it is text to read. Anything else between
+    // `<` and `>` is read as it is, as in `x<y, then z>w` and `x<y-z>w`.
+    const sanitizedText = req.text
+      .replace(/[[\]]/g, ' ')
+      .replace(
+        /<\/?(?!\p{L}[-/][\p{L}\p{N}]>)(\p{L}(?:[\p{L}\p{M}\p{N}_.'’/-]|:(?!\/)|&(?!&))*?[!?]*(?:\s+[\p{L}\p{N}][^\s<>]*?)?)\s*\/?>/gu,
+        ' $1 ',
+      );
+    const body = isMiMo
+      ? {
+          model: service.model,
+          messages: [
+            ...(service.instructions ? [{ role: 'user', content: service.instructions }] : []),
+            { role: 'assistant', content: req.text },
+          ],
+          audio: { format: 'mp3', voice },
+        }
+      : isVercelGateway
         ? {
-            model: service.model,
-            messages: [
-              ...(service.instructions ? [{ role: 'user', content: service.instructions }] : []),
-              { role: 'assistant', content: req.text },
-            ],
-            audio: { format: 'mp3', voice },
+            text: isVercelFishModel(service) ? sanitizedText : req.text,
+            voice,
+            ...(service.responseFormat !== 'none' && {
+              outputFormat: service.responseFormat ?? 'mp3',
+            }),
+            ...(service.instructions ? { instructions: service.instructions } : {}),
           }
         : {
             model: service.model,
@@ -502,49 +700,93 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
             }),
             ...(service.instructions ? { instructions: service.instructions } : {}),
           };
-      // Fish and ElevenLabs take text in square brackets as a direction for the
-      // voice (`[whispers]`) and a word or two in angle brackets as markup
-      // (`<break/>`), but in a book it is text to read. Anything else between
-      // `<` and `>` is read as it is, as in `x<y, then z>w` and `x<y-z>w`.
-      const text = req.text
-        .replace(/[[\]]/g, ' ')
-        .replace(
-          /<\/?(?!\p{L}[-/][\p{L}\p{N}]>)(\p{L}(?:[\p{L}\p{M}\p{N}_.'’/-]|:(?!\/)|&(?!&))*?[!?]*(?:\s+[\p{L}\p{N}][^\s<>]*?)?)\s*\/?>/gu,
-          ' $1 ',
-        );
-      const res = await getAIFetch()(speechEndpoint(service, encodeURIComponent(voice)), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...authHeaders(service),
-          // Fish's own route names its model without the `fish-audio/` prefix.
-          ...(isFish && { model: service.model.replace(/^fish-audio\//, '') }),
-        },
-        body: JSON.stringify(
-          isFish
-            ? { text, reference_id: voice, format: 'mp3' }
-            : isElevenLabs
-              ? { text, model_id: service.model }
-              : body,
-        ),
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        const detail = (await res.text().catch(() => '')).slice(0, 300);
-        const message = `${service.name}: HTTP ${res.status}${detail ? ` ${detail}` : ''}`;
-        if (FATAL_STATUSES.has(res.status)) throw new SpeechSynthesisFatalError(message);
-        if (res.status < 500 && !TRANSIENT_STATUSES.has(res.status)) {
-          throw new SpeechSynthesisPermanentError(message);
+    const payload = JSON.stringify(
+      isFish
+        ? { text: sanitizedText, reference_id: voice, format: 'mp3' }
+        : isElevenLabs
+          ? { text: sanitizedText, model_id: service.model }
+          : body,
+    );
+    const targetUrl = speechEndpoint(service, encodeURIComponent(voice));
+
+    let lastError: Error | null = null;
+    let minRateLimitMs: number | null = null;
+    let authFailureCount = 0;
+
+    for (const candidateKey of candidates) {
+      if (signal.aborted) throw abortError();
+      // Follow the caller's signal only while the request is in flight: tauriFetch
+      // rejects unhandled when a finished request is aborted.
+      const controller = new AbortController();
+      const onAbort = () => controller.abort();
+      signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        const res = await getAIFetch()(targetUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeadersForKey(service, candidateKey || undefined),
+            // Fish's own route names its model without the `fish-audio/` prefix.
+            ...(isFish && { model: service.model.replace(/^fish-audio\//, '') }),
+            ...(isVercelGateway && {
+              'ai-gateway-protocol-version': '0.0.1',
+              'ai-speech-model-specification-version': '4',
+              'ai-model-id': service.model,
+            }),
+          },
+          body: payload,
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          const detail = (await res.text().catch(() => '')).slice(0, 300);
+          const message = `${service.name}: HTTP ${res.status}${detail ? ` ${detail}` : ''}`;
+          if (res.status === 429) {
+            const retryMs = parseRetryAfterMs(res, detail);
+            if (pool && candidateKey) {
+              pool.cooldownUntil.set(candidateKey, Date.now() + retryMs);
+              minRateLimitMs =
+                minRateLimitMs === null ? retryMs : Math.min(minRateLimitMs, retryMs);
+              lastError = new SpeechSynthesisRateLimitError(message, retryMs);
+              continue;
+            }
+            throw new SpeechSynthesisRateLimitError(message, retryMs);
+          }
+          if (res.status === 401 || res.status === 403) {
+            if (pool && candidateKey) {
+              pool.deadUntil.set(candidateKey, Date.now() + DEAD_KEY_COOLDOWN_MS);
+              authFailureCount++;
+              lastError = new SpeechSynthesisFatalError(message);
+              continue;
+            }
+            throw new SpeechSynthesisFatalError(message);
+          }
+          if (FATAL_STATUSES.has(res.status)) throw new SpeechSynthesisFatalError(message);
+          if (res.status < 500 && !TRANSIENT_STATUSES.has(res.status)) {
+            throw new SpeechSynthesisPermanentError(message);
+          }
+          throw new Error(message);
         }
-        throw new Error(message);
+        if (isFish) return await decodeFishStream(res, sanitizedText);
+        if (isElevenLabs) return await decodeElevenLabs(res, sanitizedText);
+        const audio = isMiMo
+          ? await decodeMiMoAudio(res)
+          : isVercelGateway
+            ? await decodeVercelGatewayAudio(res)
+            : unwrapNestedWav(await res.arrayBuffer());
+        return { audio, boundaries: [] };
+      } finally {
+        signal.removeEventListener('abort', onAbort);
       }
-      if (isFish) return await decodeFishStream(res, text);
-      if (isElevenLabs) return await decodeElevenLabs(res, text);
-      const audio = isMiMo ? await decodeMiMoAudio(res) : unwrapNestedWav(await res.arrayBuffer());
-      return { audio, boundaries: [] };
-    } finally {
-      signal.removeEventListener('abort', onAbort);
     }
+
+    if (minRateLimitMs !== null) {
+      throw new SpeechSynthesisRateLimitError(
+        lastError?.message ?? `${service.name}: HTTP 429`,
+        minRateLimitMs,
+      );
+    }
+    if (authFailureCount > 0 && lastError) throw lastError;
+    throw lastError ?? new Error(`${service.name}: synthesis failed`);
   }
 
   #resolve(voiceId: string): { service: CustomTTSService; voice: string } | null {

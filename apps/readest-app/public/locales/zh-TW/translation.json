@@ -3269,5 +3269,19 @@
   "The audiobook's format can't be played on this device": "此裝置無法播放該有聲書的格式",
   "{{title}} + {{count}} more_other": "{{title}} 及另外 {{count}} 本",
   "Highlights with notes are kept": "附有筆記的標記會保留",
-  "{{count}} highlights deleted_other": "已刪除 {{count}} 個標記"
+  "{{count}} highlights deleted_other": "已刪除 {{count}} 個標記",
+  "Light Novel TTS": "輕小說朗讀特化",
+  "Merge Short Paragraphs": "短段落合併",
+  "Combine short consecutive lines into ~200-char batches for smoother context prosody and lower API RPM": "將連續短句/短段合併為約 200 字批次，提升上下文韻律連貫性並大幅降低介面請求頻率",
+  "Auto (Vercel Gateway)": "自動（Vercel 閘道）",
+  "AI Character Voices": "AI 角色配音",
+  "Automatically detect speaking characters per chapter and assign distinct voices": "朗讀時自動透過 AI 識別章節說話角色並分配不同音色（預設關閉）",
+  "No custom AI service configured yet. Add an LLM translator in Settings to enable automatic speaker detection.": "尚未設定自訂 AI 服務。請在設定中新增大語言模型服務以啟用自動角色識別。",
+  "Speaker Detection AI": "角色識別 AI 服務",
+  "One key per line or comma-separated for round-robin rotation": "每行一個 Key，或用英文逗號分隔，自動輪詢並故障切換",
+  "{{count}} keys configured (round-robin & failover)": "已設定 {{count}} 個 Key（輪詢與 429 自動切換）",
+  "Supports multiple keys (one per line or comma-separated) for rotation": "支援填多個 Key（每行一個或逗號分隔）用於輪詢",
+  "Hide / Single": "隱藏 / 單行",
+  "Multi-key / Show": "多 Key / 顯示",
+  "Comma-separated voice IDs; optionally use id=name for display labels": "多個音色 ID 用逗號分隔；可選用 id=顯示名稱 自訂名稱"
 }

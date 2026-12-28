@@ -14,8 +14,12 @@ import { SettingsPanelPanelProp } from './SettingsDialog';
 import {
   TTSHighlightGranularity,
   TTSMediaMetadataMode,
+  TTSParagraphMergeMode,
   TTSPlayerStyle,
 } from '@/services/tts/types';
+import { getSpeakerAI, getSpeakerAIs } from '@/services/tts/speakerAI';
+import { useCustomDictionaryStore } from '@/store/customDictionaryStore';
+import { saveTTSRoles } from '@/app/reader/components/tts/saveTTSRoles';
 import { getTTSCacheConfig, setTTSCacheConfig } from '@/services/tts/providers/bookCacheStore';
 import { TTSUtils } from '@/services/tts/TTSUtils';
 import { loadVoiceLibrary, type VoiceLibrary } from '@/services/tts/voiceLibrary';
@@ -75,6 +79,15 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
   const [ttsSkipInlineAnnotations, setTtsSkipInlineAnnotations] = useState(
     viewSettings.ttsSkipInlineAnnotations ?? false,
   );
+  const [ttsParagraphMerge, setTtsParagraphMerge] = useState<TTSParagraphMergeMode>(
+    viewSettings.ttsParagraphMerge ?? 'auto',
+  );
+  const [ttsAICharacterVoices, setTtsAICharacterVoices] = useState(
+    viewSettings.ttsAICharacterVoices ?? false,
+  );
+  useCustomDictionaryStore((state) => state.settings.speakerTranslatorId);
+  const speakerAIs = getSpeakerAIs(token);
+  const activeSpeakerAI = getSpeakerAI(token);
   const ttsHideTextAhead = viewSettings.ttsHideTextAhead ?? false;
   const [ttsHighlightStyle, setTtsHighlightStyle] = useState(
     viewSettings.ttsHighlightOptions.style,
@@ -103,6 +116,8 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
         React.SetStateAction<string>
       >,
       ttsSkipInlineAnnotations: setTtsSkipInlineAnnotations,
+      ttsParagraphMerge: setTtsParagraphMerge as React.Dispatch<React.SetStateAction<string>>,
+      ttsAICharacterVoices: setTtsAICharacterVoices,
     });
     saveViewSettings(envConfig, bookKey, 'ttsHideTextAhead', false, false, false);
   };
@@ -149,6 +164,30 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ttsSkipInlineAnnotations]);
+
+  useEffect(() => {
+    if (ttsParagraphMerge === viewSettings.ttsParagraphMerge) return;
+    saveViewSettings(envConfig, bookKey, 'ttsParagraphMerge', ttsParagraphMerge, false, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ttsParagraphMerge]);
+
+  const handleToggleAICharacterVoices = () => {
+    const next = !ttsAICharacterVoices;
+    setTtsAICharacterVoices(next);
+    saveViewSettings(envConfig, bookKey, 'ttsAICharacterVoices', next, false, false);
+    if (bookKey) {
+      const currentRoles = getViewSettings(bookKey)?.ttsRoles;
+      if (currentRoles && currentRoles.enabled !== next) {
+        void saveTTSRoles(envConfig, bookKey, { ...currentRoles, enabled: next });
+      }
+    }
+  };
+
+  const handleSpeakerAIChange = (event: React.ChangeEvent<HTMLSelectElement>) => {
+    const { setContextOptions, saveCustomDictionaries } = useCustomDictionaryStore.getState();
+    setContextOptions({ speakerTranslatorId: event.target.value });
+    void saveCustomDictionaries(envConfig);
+  };
 
   const handleHideTextAheadChange = (next: boolean) => {
     saveViewSettings(envConfig, bookKey, 'ttsHideTextAhead', next, false, false);
@@ -276,6 +315,50 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
           onClick={handleOpenCustomServices}
           data-setting-id='settings.tts.customServices'
         />
+      </BoxedList>
+
+      <BoxedList title={_('Light Novel TTS')} data-setting-id='settings.tts.lightNovel'>
+        <SettingsRow
+          label={_('Merge Short Paragraphs')}
+          description={_(
+            'Combine short consecutive lines into ~200-char batches for smoother context prosody and lower API RPM',
+          )}
+          data-setting-id='settings.tts.paragraphMerge'
+        >
+          <SettingsSelect
+            value={ttsParagraphMerge}
+            onChange={(event) => setTtsParagraphMerge(event.target.value as TTSParagraphMergeMode)}
+            ariaLabel={_('Merge Short Paragraphs')}
+            options={[
+              { value: 'auto', label: _('Auto (Vercel Gateway)') },
+              { value: 'on', label: _('Always') },
+              { value: 'off', label: _('Off') },
+            ]}
+          />
+        </SettingsRow>
+        <SettingsSwitchRow
+          label={_('AI Character Voices')}
+          description={
+            ttsAICharacterVoices && speakerAIs.length === 0
+              ? _(
+                  'No custom AI service configured yet. Add an LLM translator in Settings to enable automatic speaker detection.',
+                )
+              : _('Automatically detect speaking characters per chapter and assign distinct voices')
+          }
+          checked={ttsAICharacterVoices}
+          onChange={handleToggleAICharacterVoices}
+          data-setting-id='settings.tts.aiCharacterVoices'
+        />
+        {ttsAICharacterVoices && speakerAIs.length > 0 && (
+          <SettingsRow label={_('Speaker Detection AI')}>
+            <SettingsSelect
+              value={activeSpeakerAI?.id ?? speakerAIs[0]!.id}
+              onChange={handleSpeakerAIChange}
+              ariaLabel={_('Speaker Detection AI')}
+              options={speakerAIs.map(({ id, name }) => ({ value: id, label: name }))}
+            />
+          </SettingsRow>
+        )}
       </BoxedList>
 
       <TTSHighlightStyleEditor

@@ -163,5 +163,19 @@
   "{{count}} new_one": "{{count}} new",
   "{{count}} new_other": "{{count}} new",
   "{{count}} highlights deleted_one": "{{count}} highlight deleted",
-  "{{count}} highlights deleted_other": "{{count}} highlights deleted"
+  "{{count}} highlights deleted_other": "{{count}} highlights deleted",
+  "Light Novel TTS": "Light Novel TTS",
+  "Merge Short Paragraphs": "Merge Short Paragraphs",
+  "Combine short consecutive lines into ~200-char batches for smoother context prosody and lower API RPM": "Combine short consecutive lines into ~200-char batches for smoother context prosody and lower API RPM",
+  "Auto (Vercel Gateway)": "Auto (Vercel Gateway)",
+  "AI Character Voices": "AI Character Voices",
+  "Automatically detect speaking characters per chapter and assign distinct voices": "Automatically detect speaking characters per chapter and assign distinct voices",
+  "No custom AI service configured yet. Add an LLM translator in Settings to enable automatic speaker detection.": "No custom AI service configured yet. Add an LLM translator in Settings to enable automatic speaker detection.",
+  "Speaker Detection AI": "Speaker Detection AI",
+  "One key per line or comma-separated for round-robin rotation": "One key per line or comma-separated for round-robin rotation",
+  "{{count}} keys configured (round-robin & failover)": "{{count}} keys configured (round-robin & failover)",
+  "Supports multiple keys (one per line or comma-separated) for rotation": "Supports multiple keys (one per line or comma-separated) for rotation",
+  "Hide / Single": "Hide / Single",
+  "Multi-key / Show": "Multi-key / Show",
+  "Comma-separated voice IDs; optionally use id=name for display labels": "Comma-separated voice IDs; optionally use id=name for display labels"
 }

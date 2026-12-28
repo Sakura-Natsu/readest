@@ -7,7 +7,9 @@ import {
   isElevenLabsService,
   isFishService,
   isMiMoService,
+  isVercelGatewayService,
   OpenAICompatibleSpeechProvider,
+  parseApiKeys,
   speechEndpoint,
 } from '@/services/tts/providers/openaiCompatible';
 import type { CustomTTSService } from '@/types/customTTS';
@@ -21,12 +23,20 @@ import {
 import SubPageHeader from './SubPageHeader';
 
 const BASE_URL_PRESETS = [
+  'https://ai-gateway.vercel.sh',
   'https://api.openai.com/v1',
   'https://api.siliconflow.cn/v1',
   'http://127.0.0.1:8880/v1',
 ];
 
-const MODEL_PRESETS = ['gpt-4o-mini-tts', 'tts-1', 'tts-1-hd', 'kokoro'];
+const MODEL_PRESETS = [
+  'fish-audio/s3-pro',
+  'fish-audio/s3-pro-free',
+  'gpt-4o-mini-tts',
+  'tts-1',
+  'tts-1-hd',
+  'kokoro',
+];
 
 type Draft = Omit<CustomTTSService, 'id' | 'addedAt' | 'updatedAt'>;
 
@@ -57,6 +67,10 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState('');
   const [voiceCount, setVoiceCount] = useState<number | null>(null);
+  const parsedKeys = parseApiKeys(draft.apiKey);
+  const [showMultiKeys, setShowMultiKeys] = useState(
+    () => (service?.apiKey?.includes('\n') ?? false) || parseApiKeys(service?.apiKey).length > 1,
+  );
 
   const canSave = !!draft.name.trim() && !!draft.baseUrl.trim() && !!draft.model.trim();
 
@@ -173,17 +187,49 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
           </datalist>
         </Field>
         <Field id='tts-api-key' label={_('API Key')}>
-          <input
-            id='tts-api-key'
-            type='password'
-            className={inputClass}
-            value={draft.apiKey ?? ''}
-            // A cleared key stays '' rather than undefined: it syncs, so
-            // other devices drop it too.
-            onChange={(e) => update({ apiKey: e.target.value })}
-            placeholder={_('Optional for local servers')}
-            autoComplete='off'
-          />
+          <div className='flex flex-col gap-1.5'>
+            {showMultiKeys ? (
+              <textarea
+                id='tts-api-key'
+                dir='ltr'
+                rows={3}
+                className='textarea textarea-sm eink-bordered w-full font-mono text-xs'
+                value={draft.apiKey ?? ''}
+                onChange={(e) => update({ apiKey: e.target.value })}
+                placeholder={_('One key per line or comma-separated for round-robin rotation')}
+                autoComplete='off'
+                spellCheck={false}
+              />
+            ) : (
+              <input
+                id='tts-api-key'
+                type='password'
+                className={inputClass}
+                value={draft.apiKey ?? ''}
+                // A cleared key stays '' rather than undefined: it syncs, so
+                // other devices drop it too.
+                onChange={(e) => update({ apiKey: e.target.value })}
+                placeholder={_('Optional for local servers')}
+                autoComplete='off'
+              />
+            )}
+            <div className='flex items-center justify-between gap-2 text-xs'>
+              <span className='text-base-content/60'>
+                {parsedKeys.length > 1
+                  ? _('{{count}} keys configured (round-robin & failover)', {
+                      count: parsedKeys.length,
+                    })
+                  : _('Supports multiple keys (one per line or comma-separated) for rotation')}
+              </span>
+              <button
+                type='button'
+                className='link text-base-content/70 shrink-0 no-underline hover:underline'
+                onClick={() => setShowMultiKeys((v) => !v)}
+              >
+                {showMultiKeys ? _('Hide / Single') : _('Multi-key / Show')}
+              </button>
+            </div>
+          </div>
         </Field>
         <Field id='tts-model' label={_('Model')}>
           <input
@@ -208,8 +254,15 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
             className={inputClass}
             value={draft.voices ?? ''}
             onChange={(e) => update({ voices: e.target.value })}
-            placeholder='Kore, Puck, Zephyr'
+            placeholder={
+              isVercelGatewayService(draft) || isFishService(draft)
+                ? 'b2bae87846664174ac64c0a805daafdd=女主'
+                : 'Kore, Puck, Zephyr'
+            }
           />
+          <span className='text-base-content/60 text-xs'>
+            {_('Comma-separated voice IDs; optionally use id=name for display labels')}
+          </span>
         </Field>
         {!isFishService(draft) && !isElevenLabsService(draft) && (
           <Field id='tts-instructions' label={_('Instructions')}>

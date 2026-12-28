@@ -35,9 +35,15 @@ import {
   TTSHighlightGranularity,
   TTSHighlightOptions,
   TTSMark,
+  TTSParagraphMergeMode,
   TTSRoles,
   TTSVoice,
 } from './types';
+import {
+  planMergedBatch,
+  type BatchParagraphInput,
+  type MergedSpeechBatch,
+} from './lightNovelBatch';
 import { createTTSNodeFilter } from './nodeFilter';
 import { expandRangeOverRuby } from '@/utils/ruby';
 import { applyAheadMask, clearAheadMask } from '@/utils/aheadMask';
@@ -455,6 +461,10 @@ export class TTSController extends EventTarget {
   // The user's own OpenAI-compatible services (premium, BYOK): like Readest
   // Voice, never the default engine, only chosen by picking one of its voices.
   ttsCustomClient: BufferedTTSClient;
+  #customProvider: OpenAICompatibleSpeechProvider;
+  #paragraphMergeMode: TTSParagraphMergeMode = 'auto';
+  #mergedParagraphOffset = 0;
+  #mergedParagraphCount = 1;
   // Supplied by the reader (setCustomTTSServices) so the controller stays free
   // of store imports.
   #customTTSServices: () => CustomTTSService[] = () => [];
@@ -501,6 +511,7 @@ export class TTSController extends EventTarget {
       () => this.#customTTSServices(),
       async () => isCustomTTSAllowed(getSignedInToken()),
     );
+    this.#customProvider = customProvider;
     this.ttsCustomClient = new BufferedTTSClient(
       cacheStore ? new CachingProvider(customProvider, cacheStore) : customProvider,
       this,
@@ -2480,9 +2491,99 @@ export class TTSController extends EventTarget {
     for await (const _ of iter);
   }
 
+  setParagraphMergeMode(mode: TTSParagraphMergeMode) {
+    this.#paragraphMergeMode = mode;
+  }
+
+  #shouldMergeParagraphs(): boolean {
+    if (this.ttsClient !== this.ttsCustomClient || this.narrationActive) return false;
+    if (this.#paragraphMergeMode === 'off') return false;
+    if (this.#paragraphMergeMode === 'on') return true;
+    const voiceId =
+      this.ttsCustomClient.getVoiceId() ||
+      TTSUtils.getPreferredVoice(this.ttsCustomClient.name, this.ttsLang) ||
+      TTSUtils.getPreferredVoice(this.ttsCustomClient.name, MULTILINGUAL_LANG) ||
+      '';
+    return !!voiceId && this.#customProvider.prefersParagraphBatching(voiceId);
+  }
+
+  // Synchronously peeks `count` upcoming paragraphs starting `skip` paragraphs
+  // after the current foliate-js cursor, then rewinds back and restores the
+  // live mark so highlight state is untouched.
+  #peekUpcomingRawSSMLs(skip: number, count: number): string[] {
+    const tts = this.#getTts();
+    if (!tts) return [];
+    const reading = tts.getLastRange();
+    let stepped = 0;
+    const rawSsmls: string[] = [];
+    for (let i = 0; i < skip + count; i++) {
+      const next = tts.next();
+      if (!next) break;
+      stepped++;
+      if (i >= skip) rawSsmls.push(next);
+    }
+    for (let i = 0; i < stepped; i++) {
+      tts.prev();
+    }
+    const last = this.#lastSetMark;
+    if (reading && last && isSameRange(last.range, reading)) {
+      this.#suppressMarkHighlight = true;
+      tts.setMark(last.name);
+      this.#suppressMarkHighlight = false;
+    }
+    return rawSsmls;
+  }
+
+  async #collectMergedBatch(
+    currentSsml: string,
+    firstBatch: boolean,
+  ): Promise<MergedSpeechBatch | null> {
+    const upcomingRaw = this.#peekUpcomingRawSSMLs(0, 9);
+    const paragraphs: BatchParagraphInput[] = [{ marks: this.#parseMarks(currentSsml).marks }];
+    for (const raw of upcomingRaw) {
+      const processed = await this.#preprocessSSML(raw, false, this.#ttsSectionIndex);
+      if (!processed) break;
+      paragraphs.push({ marks: this.#parseMarks(processed).marks });
+    }
+    return planMergedBatch(paragraphs, { firstBatch });
+  }
+
+  dispatchMergedSegment(paragraphOffset: number, mark: TTSMark): void {
+    const tts = this.#getTts();
+    while (this.#mergedParagraphOffset < paragraphOffset && tts) {
+      if (!tts.next()) break;
+      this.#mergedParagraphOffset++;
+    }
+    this.dispatchSpeakMark(mark, false, false);
+  }
+
   async preloadNextSSML(count: number = 4) {
     const tts = this.#getTts();
     if (!tts) return;
+    if (this.#shouldMergeParagraphs()) {
+      const skip = Math.max(0, this.#mergedParagraphCount - 1 - this.#mergedParagraphOffset);
+      const upcomingRaw = this.#peekUpcomingRawSSMLs(skip, 10);
+      if (!upcomingRaw.length) return;
+      const processed: string[] = [];
+      for (const raw of upcomingRaw) {
+        const ssml = await this.#preprocessSSML(raw, false, this.#ttsSectionIndex);
+        if (!ssml) break;
+        processed.push(ssml);
+      }
+      if (!processed.length) return;
+      const { signal } = this.#preloadAbort;
+      const batch = planMergedBatch(
+        processed.map((ssml) => ({ marks: this.#parseMarks(ssml).marks })),
+        { firstBatch: false },
+      );
+      if (batch) {
+        const iter = this.ttsCustomClient.speakMergedBatch(batch, signal, true);
+        for await (const _ of iter);
+      } else {
+        await this.preloadSSML(processed[0], signal);
+      }
+      return;
+    }
     // A windowed engine takes preloads as hints it batches on a GPU worker that
     // is slower than an online voice: keep about three minutes of upcoming
     // paragraphs requested, however short they are, so the buffer never drains.
@@ -2832,6 +2933,9 @@ export class TTSController extends EventTarget {
         // A step mode speaks one sentence per utterance, so the engine stops
         // exactly where the sentence does.
         const stepped = !oneTime && this.#stepsBySentence();
+        this.#mergedParagraphOffset = 0;
+        this.#mergedParagraphCount = 1;
+        let mergedBatch: MergedSpeechBatch | null = null;
         if (!oneTime) {
           if (!plainText || marks.length === 0) {
             resolve();
@@ -2839,7 +2943,15 @@ export class TTSController extends EventTarget {
           } else {
             this.dispatchSpeakMark(marks[0], true);
           }
-          await this.preloadSSML(ssml, signal);
+          if (!stepped && !this.#loopB && this.#shouldMergeParagraphs()) {
+            mergedBatch = await this.#collectMergedBatch(ssml, !isAutoAdvance);
+            if (signal.aborted) return;
+          }
+          if (mergedBatch) {
+            this.#mergedParagraphCount = mergedBatch.paragraphCount;
+          } else {
+            await this.preloadSSML(ssml, signal);
+          }
         }
         if (signal.aborted) return;
         // Paused while the utterance loaded: the engine had nothing to pause
@@ -2848,10 +2960,12 @@ export class TTSController extends EventTarget {
         // Only the native client surfaces an offline engine failure as a
         // terminal 'error' code (Edge/Web throw, which the catch below handles).
         const canSkipOnError = this.ttsClient === this.ttsNativeClient;
-        const iter = await this.ttsClient.speak(
-          stepped ? truncateSSMLAfterMark(ssml, marks[0]!.name) : ssml,
-          signal,
-        );
+        const iter = mergedBatch
+          ? this.ttsCustomClient.speakMergedBatch(mergedBatch, signal)
+          : await this.ttsClient.speak(
+              stepped ? truncateSSMLAfterMark(ssml, marks[0]!.name) : ssml,
+              signal,
+            );
         let lastCode;
         let lastMessage: string | undefined;
         // A step mode switched on mid-paragraph still has to stop where the
@@ -2913,6 +3027,15 @@ export class TTSController extends EventTarget {
           await this.#afterSentence(range, advance, signal, endedPaused);
         } else if (lastCode === 'end' && this.state === 'playing' && !oneTime) {
           this.#consecutiveSpeakErrors = 0;
+          if (mergedBatch) {
+            const tts = this.#getTts();
+            while (this.#mergedParagraphOffset < mergedBatch.paragraphCount - 1 && tts) {
+              if (!tts.next()) break;
+              this.#mergedParagraphOffset++;
+            }
+          }
+          this.#mergedParagraphOffset = 0;
+          this.#mergedParagraphCount = 1;
           resolve();
           await this.#delayParagraphGap(signal);
           if (signal.aborted) return;

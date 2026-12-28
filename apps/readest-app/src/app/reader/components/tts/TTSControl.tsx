@@ -44,14 +44,19 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
     tts.ttsClientsInited,
   );
   const activeSectionIndex = tts.ttsSectionIndex;
+  const viewSettings = getViewSettings(bookKey);
   // Here, not in the player: it goes on when the player is closed.
-  const speakerSearch = useSpeakerSearch(bookKey, tts.isTTSActive, activeSectionIndex, tts);
+  const speakerSearch = useSpeakerSearch(
+    bookKey,
+    tts.isTTSActive,
+    activeSectionIndex,
+    tts,
+    viewSettings?.ttsAICharacterVoices ?? false,
+  );
   const speakersVersion = useSpeakerSync(
     bookKey,
     !!speakerSearch && (speakerSearch.chapter.running || speakerSearch.book.running),
   );
-
-  const viewSettings = getViewSettings(bookKey);
   const isEink = viewSettings?.isEink ?? false;
   const playerStyle = viewSettings?.ttsPlayerStyle ?? 'full';
   const hasTimeline = tts.ttsClientsInited && tts.handleSupportsPlaybackInfo();

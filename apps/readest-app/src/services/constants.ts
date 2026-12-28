@@ -631,6 +631,8 @@ export const DEFAULT_TTS_CONFIG: TTSConfig = {
   ttsSkipInlineAnnotations: false,
   ttsPauseAfterSentence: false,
   ttsHideTextAhead: false,
+  ttsParagraphMerge: 'auto',
+  ttsAICharacterVoices: false,
 };
 
 export const DEFAULT_TRANSLATOR_CONFIG: TranslatorConfig = {

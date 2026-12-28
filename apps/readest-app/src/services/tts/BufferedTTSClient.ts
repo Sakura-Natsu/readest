@@ -11,6 +11,7 @@ import type { SentencePart } from './TTSDownloader';
 import { groupProviderVoices, offersVoice } from './voiceGroups';
 import { alignBoundariesToSpeech, findBoundaryIndexAtTime } from './wordHighlight';
 import { applyEdgeFade, findSpeechBounds } from './pcm';
+import { computeSegmentOffsets, type MergedSpeechBatch } from './lightNovelBatch';
 import { timeStretchInWorker } from './timeStretchWorker';
 import { DEFAULT_PARAGRAPH_GAP_SEC, DEFAULT_SENTENCE_GAP_SEC, gapAfterSentence } from './gap';
 import {
@@ -25,6 +26,7 @@ import {
   SpeechProvider,
   SpeechSynthesisFatalError,
   SpeechSynthesisPermanentError,
+  SpeechSynthesisRateLimitError,
   SpeechSynthesisRequest,
   SpeechSynthesisResult,
 } from './providers/types';
@@ -194,7 +196,19 @@ export class BufferedTTSClient implements TTSClient {
         lastError = err;
         console.warn(`TTS synthesis attempt ${attempt}/${maxAttempts} failed`, err);
         if (attempt < maxAttempts && !signal.aborted) {
-          await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
+          const delayMs =
+            err instanceof SpeechSynthesisRateLimitError ? err.retryAfterMs : 200 * attempt;
+          await new Promise<void>((resolve) => {
+            const onAbort = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(() => {
+              signal.removeEventListener('abort', onAbort);
+              resolve();
+            }, delayMs);
+            signal.addEventListener('abort', onAbort, { once: true });
+          });
         }
       }
     }
@@ -354,7 +368,7 @@ export class BufferedTTSClient implements TTSClient {
         } else if (event.kind === 'session-end') {
           yield { code: 'end', message: 'Speak finished' } as TTSMessageEvent;
           return;
-        } else {
+        } else if (event.kind === 'error') {
           yield { code: 'error', message: event.message } as TTSMessageEvent;
           return;
         }
@@ -362,6 +376,178 @@ export class BufferedTTSClient implements TTSClient {
     } finally {
       // The controller aborts the signal after every successful paragraph; a
       // lingering listener would push a stale 'Aborted' into a dead queue.
+      if (abortHandler) signal.removeEventListener('abort', abortHandler);
+      this.#stopWordTracking();
+      if (this.#activeGeneration === generation) {
+        this.#isPlaying = false;
+        this.#activeGeneration = null;
+        this.#activeQueue = null;
+        this.#player.abortSession();
+      }
+    }
+  }
+
+  // Speaks a light-novel merged batch (multiple consecutive short sentences or
+  // paragraphs sharing one language and voice) in a single synthesis request,
+  // advancing the controller's highlight proportionally across sub-segments.
+  async *speakMergedBatch(batch: MergedSpeechBatch, signal: AbortSignal, preload = false) {
+    const voiceId = await this.#voiceFor(batch.lang, batch.voice);
+    this.#speakingLang = batch.lang;
+    this.#currentVoiceId = await this.getVoiceIdFromLang(batch.lang);
+    const req: SpeechSynthesisRequest = {
+      lang: batch.lang,
+      text: batch.text,
+      voice: voiceId,
+      pitch: this.#pitch,
+    };
+
+    if (preload) {
+      if (!signal.aborted) {
+        try {
+          const audio = await this.#synthesizeWithRetry(batch.lang, batch.text, voiceId, signal);
+          if (audio && !signal.aborted) {
+            this.#recordDurations(voiceId, batch.text, audio.boundaries);
+            this.#prepareAhead(req, audio.data);
+          }
+        } catch (err) {
+          console.warn('Error preloading merged batch', err);
+        }
+      }
+      yield { code: 'end', message: 'Preload finished' } as TTSMessageEvent;
+      return;
+    }
+
+    await this.stopInternal();
+
+    const queue = new AsyncQueue<SpeakQueueEvent>();
+    const chunkMeta: ChunkMeta[] = [];
+    this.#activeQueue = queue;
+    this.#chunkMeta = chunkMeta;
+
+    const generation = this.#player.startSession(
+      (event: WebAudioPlayerEvent) => {
+        if (event.type === 'chunk-start') {
+          queue.push({ kind: 'chunk-start', index: event.chunkIndex });
+        } else if (event.type === 'session-end') {
+          queue.push({ kind: 'session-end' });
+        } else {
+          queue.push({ kind: 'error', message: event.message });
+        }
+      },
+      { startAfterPreviousSec: this.#paragraphGapSec },
+    );
+    this.#activeGeneration = generation;
+    this.#isPlaying = true;
+    await this.#player.ensureContext();
+
+    const firstMark = batch.segments[0]!.mark;
+    const rate = this.#rate;
+    this.#playingParagraphKey = this.#preparedKey(req, rate);
+
+    (async () => {
+      try {
+        if (signal.aborted || this.#activeGeneration !== generation) return;
+        let audio: { data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined;
+        try {
+          audio = await this.#synthesizeWithRetry(batch.lang, batch.text, voiceId, signal);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          queue.push({ kind: 'error', message });
+          return;
+        }
+        if (!audio || signal.aborted || this.#activeGeneration !== generation) return;
+        this.#consecutiveSkips = 0;
+
+        if (this.#player instanceof NativeAudioPlayer) {
+          const ready = await this.#player.waitUntilReady(generation);
+          if (!ready || signal.aborted) return;
+          const meta: ChunkMeta = {
+            mark: firstMark,
+            boundaries: [],
+            trimStartSec: 0,
+            trimmedDurationSec: 0,
+            req,
+          };
+          chunkMeta.push(meta);
+          try {
+            const durationSec = await this.#player.scheduleRawChunk(generation, 0, audio.data, {
+              gapSec: this.#paragraphGapSec,
+            });
+            meta.trimmedDurationSec = durationSec;
+            this.#recordDurations(voiceId, batch.text, [], durationSec);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            queue.push({ kind: 'error', message });
+            return;
+          }
+        } else {
+          const webPlayer = this.#player;
+          let prepared: PreparedChunk;
+          try {
+            const ahead = this.#takePrepared(req, rate);
+            prepared = await (ahead ?? this.#prepareChunkBuffer(webPlayer, audio.data, rate));
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            queue.push({ kind: 'error', message });
+            return;
+          }
+          this.#recordDurations(voiceId, batch.text, [], prepared.trimmedDurationSec);
+          const ready = await this.#player.waitUntilReady(generation);
+          if (!ready || signal.aborted) return;
+          chunkMeta.push({
+            mark: firstMark,
+            boundaries: [],
+            trimStartSec: prepared.trimStartSec,
+            trimmedDurationSec: prepared.trimmedDurationSec,
+            req,
+          });
+          this.#player.scheduleChunk(generation, prepared.buffer, {
+            trimStartSec: prepared.trimStartSec,
+            mediaScale: prepared.trimmedDurationSec / prepared.buffer.duration,
+            gapSec: this.#paragraphGapSec,
+          });
+        }
+
+        if (!signal.aborted && this.#activeGeneration === generation) {
+          this.#player.endSession(generation);
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        queue.push({ kind: 'error', message });
+      }
+    })();
+
+    let abortHandler: (() => void) | null = null;
+    try {
+      if (signal.aborted) {
+        yield { code: 'error', message: 'Aborted' } as TTSMessageEvent;
+        return;
+      }
+      abortHandler = () => queue.push({ kind: 'error', message: 'Aborted' });
+      signal.addEventListener('abort', abortHandler);
+
+      for (;;) {
+        const event = await queue.next();
+        if (event.kind === 'chunk-start') {
+          const meta = chunkMeta[event.index];
+          if (!meta) continue;
+          const firstSeg = batch.segments[0]!;
+          this.controller?.dispatchMergedSegment(firstSeg.paragraphOffset, firstSeg.mark);
+          this.#startMergedSegmentTracking(generation, event.index, meta, batch);
+          yield {
+            code: 'boundary',
+            message: `Start merged batch: ${firstSeg.mark.name}`,
+            mark: firstSeg.mark.name,
+          } as TTSMessageEvent;
+        } else if (event.kind === 'session-end') {
+          yield { code: 'end', message: 'Speak finished' } as TTSMessageEvent;
+          return;
+        } else if (event.kind === 'error') {
+          yield { code: 'error', message: event.message } as TTSMessageEvent;
+          return;
+        }
+      }
+    } finally {
       if (abortHandler) signal.removeEventListener('abort', abortHandler);
       this.#stopWordTracking();
       if (this.#activeGeneration === generation) {
@@ -732,6 +918,43 @@ export class BufferedTTSClient implements TTSClient {
       cancelAnimationFrame(this.#wordTrackingRafId);
       this.#wordTrackingRafId = null;
     }
+  }
+
+  // Proportionally advances sentence/paragraph highlights while a merged
+  // light-novel batch plays back as one continuous audio buffer.
+  #startMergedSegmentTracking(
+    generation: number,
+    chunkIndex: number,
+    meta: ChunkMeta,
+    batch: MergedSpeechBatch,
+  ): void {
+    this.#stopWordTracking();
+    const controller = this.controller;
+    if (!controller || batch.segments.length <= 1) return;
+    let lastSegmentIndex = 0;
+    let cachedDuration = 0;
+    let timings: Array<{ startSec: number; endSec: number }> = [];
+    const tick = () => {
+      const pos = this.#player.getPlaybackPosition(generation);
+      if (pos && pos.chunkIndex === chunkIndex && meta.trimmedDurationSec > 0) {
+        if (cachedDuration !== meta.trimmedDurationSec) {
+          cachedDuration = meta.trimmedDurationSec;
+          timings = computeSegmentOffsets(batch.segments, cachedDuration);
+        }
+        const elapsed = Math.max(0, pos.mediaTimeSec - meta.trimStartSec);
+        let nextIndex = lastSegmentIndex;
+        while (nextIndex + 1 < timings.length && elapsed >= timings[nextIndex + 1]!.startSec) {
+          nextIndex++;
+        }
+        if (nextIndex > lastSegmentIndex) {
+          lastSegmentIndex = nextIndex;
+          const seg = batch.segments[nextIndex]!;
+          controller.dispatchMergedSegment(seg.paragraphOffset, seg.mark);
+        }
+      }
+      this.#wordTrackingRafId = requestAnimationFrame(tick);
+    };
+    this.#wordTrackingRafId = requestAnimationFrame(tick);
   }
 
   async pause() {

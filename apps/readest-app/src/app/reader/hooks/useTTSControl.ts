@@ -430,6 +430,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         controller.setSkipInlineAnnotations(
           getViewSettings(bookKey)?.ttsSkipInlineAnnotations ?? false,
         );
+        controller.setParagraphMergeMode(getViewSettings(bookKey)?.ttsParagraphMerge ?? 'auto');
         controller.setSkipEmbeddedTranslation(
           getViewSettings(bookKey)?.hideEmbeddedTranslation ?? false,
         );
@@ -1122,6 +1123,10 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   }, [viewSettings?.ttsSkipInlineAnnotations]);
 
   useEffect(() => {
+    ttsControllerRef.current?.setParagraphMergeMode(viewSettings?.ttsParagraphMerge ?? 'auto');
+  }, [viewSettings?.ttsParagraphMerge]);
+
+  useEffect(() => {
     ttsControllerRef.current?.setSkipEmbeddedTranslation(
       viewSettings?.hideEmbeddedTranslation ?? false,
     );
@@ -1289,6 +1294,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           handleSectionChange,
         );
         ttsController.setSkipInlineAnnotations(viewSettings.ttsSkipInlineAnnotations ?? false);
+        ttsController.setParagraphMergeMode(viewSettings.ttsParagraphMerge ?? 'auto');
         ttsController.setSkipEmbeddedTranslation(viewSettings.hideEmbeddedTranslation ?? false);
         ttsController.setCustomTTSServices(getEnabledCustomTTSServices);
         ttsController.getRoles = () => getViewSettings(bookKey)?.ttsRoles;
