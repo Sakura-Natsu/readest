@@ -342,6 +342,10 @@ export class TTSController extends EventTarget {
   // The section #tts reads. #ttsSectionIndex moves first, while the next
   // section opens.
   #ttsTextSectionIndex = -1;
+  // Retained chunk boundary anchor when crossing a chunk while detached
+  // (headless). Applied via tts.from(anchor(doc)) on the unchunked section
+  // document instead of restarting at paragraph 0.
+  #pendingChunkAnchor: ((doc: Document) => Range) | null = null;
 
   // Virtual section timeline for position/duration/seek (Edge client only).
   // Built lazily OFF the playback critical path: enumerating a 2000-sentence
@@ -717,6 +721,7 @@ export class TTSController extends EventTarget {
     this.onSectionChange = bindings.onSectionChange;
     this.getRoles = bindings.getRoles;
     this.#attached = true;
+    this.#pendingChunkAnchor = null;
     const markedRange = oldTts?.getLastRange?.();
     // Read from the text itself: #lastSetMark can still be another section's, or
     // the voice's before this one, whose marks are named the same.
@@ -1323,6 +1328,7 @@ export class TTSController extends EventTarget {
 
   #setSectionIndex(sectionIndex: number) {
     if (this.#ttsSectionIndex === sectionIndex) return;
+    this.#pendingChunkAnchor = null;
     this.#ttsSectionIndex = sectionIndex;
     this.dispatchEvent(
       new CustomEvent('tts-section-change', {
@@ -1343,6 +1349,7 @@ export class TTSController extends EventTarget {
   // `sectionIndex` is the section the range was taken in, for one no longer on
   // screen: narration can have opened another, where the range means nothing.
   startFromRange(range: Range, sectionIndex = this.#ttsSectionIndex): string | undefined {
+    this.#pendingChunkAnchor = null;
     const tts = this.#getTts();
     if (!tts) return undefined;
     let targetRange = range;
@@ -1368,6 +1375,7 @@ export class TTSController extends EventTarget {
   }
 
   async #initTTSForSection(sectionIndex: number): Promise<boolean> {
+    this.#pendingChunkAnchor = null;
     const sections = this.view.book.sections;
     if (!sections || sectionIndex < 0 || sectionIndex >= sections.length) {
       return false;
@@ -1949,6 +1957,7 @@ export class TTSController extends EventTarget {
   // plays — its only caller is the play button on the line under the reader's
   // finger, and that button means "read from here".
   async seekToLyric(line: number): Promise<void> {
+    this.#pendingChunkAnchor = null;
     this.clearSeekPreview();
     await this.initViewTTS();
     const timeline = await this.ensureTimeline();
@@ -2161,6 +2170,7 @@ export class TTSController extends EventTarget {
   // and page-follow stay on the target sentence. A continuous recording can
   // also start exactly at the requested offset inside that sentence.
   async seekToTime(seconds: number): Promise<void> {
+    this.#pendingChunkAnchor = null;
     this.clearSeekPreview();
     await this.initViewTTS();
     const timeline = await this.ensureTimeline();
@@ -2212,6 +2222,7 @@ export class TTSController extends EventTarget {
   }
 
   async #seekBy(seconds: number): Promise<void> {
+    this.#pendingChunkAnchor = null;
     await this.initViewTTS();
     await this.ensureTimeline();
     const info = this.getPlaybackInfo();
@@ -2332,15 +2343,40 @@ export class TTSController extends EventTarget {
     return this.#ttsDoc ? adjacentChunkAnchor(this.#ttsDoc, direction) : null;
   }
 
-  // Read on into the neighboring chunk of the section. The view goes there
-  // even when the user has paged away: a chunk's text exists only once it is
-  // rendered.
+  // Read on into the neighboring chunk of the section. While attached, the
+  // view goes there even when the user has paged away: a chunk's text exists
+  // only once it is rendered. While detached (headless), the renderer is
+  // closed, so initialize the full unchunked section and retain the chunk
+  // anchor so playback resumes at the boundary instead of paragraph 0.
   async #initTTSForAdjacentChunk(direction: 1 | -1): Promise<boolean> {
     const anchor = this.#adjacentChunkAnchor(direction);
     if (!anchor) return false;
     const index = this.#ttsSectionIndex;
+    if (!this.#attached) {
+      const ok = await this.#initTTSForSection(index);
+      if (ok && !this.#attached && this.#ttsSectionIndex === index) {
+        this.#pendingChunkAnchor = anchor;
+      }
+      return ok;
+    }
     await this.view.renderer.goTo({ index, anchor });
     return await this.#initTTSForSection(index);
+  }
+
+  #consumePendingChunkAnchor(): string | undefined {
+    const anchor = this.#pendingChunkAnchor;
+    this.#pendingChunkAnchor = null;
+    if (!anchor) return undefined;
+    const tts = this.#getTts();
+    const doc = this.#ttsDoc;
+    if (!tts || !doc) return undefined;
+    try {
+      const range = anchor(doc);
+      return range ? tts.from(range) : undefined;
+    } catch (err) {
+      console.warn('[TTS] failed to resolve pending chunk anchor', err);
+      return undefined;
+    }
   }
 
   // One section at a time, in the order asked for: a load finishing after a
@@ -2475,7 +2511,7 @@ export class TTSController extends EventTarget {
     isAutoAdvance = false,
   ) {
     if (await initSection()) {
-      const ssml = read();
+      const ssml = this.#consumePendingChunkAnchor() ?? read();
       if (isPlaying) this.#speak(ssml, false, isAutoAdvance);
     } else {
       // No adjacent section in this direction: the session has run out of
@@ -3380,7 +3416,10 @@ export class TTSController extends EventTarget {
   async stop(handover = false) {
     this.#awaitingAudioSince = null;
     // A handover (the next paragraph starting) keeps them: they are its audio.
-    if (!handover) this.#withdrawPreloads();
+    if (!handover) {
+      this.#pendingChunkAnchor = null;
+      this.#withdrawPreloads();
+    }
     if (this.#currentSpeakAbortController) {
       this.#currentSpeakAbortController.abort();
     }
@@ -3506,11 +3545,9 @@ export class TTSController extends EventTarget {
     const tts = this.#getTts();
     // Mark navigation needs a current paragraph. resume() positions a fresh
     // iterator without resetting an existing position; empty sections return no SSML.
-    const ssml = byMark
-      ? tts?.resume()
-        ? tts.nextMark(!isPlaying)
-        : undefined
-      : tts?.next(!isPlaying);
+    const ssml =
+      this.#consumePendingChunkAnchor() ??
+      (byMark ? (tts?.resume() ? tts.nextMark(!isPlaying) : undefined) : tts?.next(!isPlaying));
     if (!ssml) {
       // the end of a chunk is not the end of the chapter
       if (isAutoAdvance && isPlaying && this.stopAtChapterEnd && !this.#adjacentChunkAnchor(1)) {
@@ -4143,6 +4180,7 @@ export class TTSController extends EventTarget {
     if (ownsView) this.#clearAllHighlights();
     if (ownsView && this.#attached) clearAheadMask(this.view);
     this.#ttsSectionIndex = -1;
+    this.#pendingChunkAnchor = null;
     this.#sectionTimeline = null;
     this.#timelineSectionIndex = -1;
     this.#currentSentenceIndex = -1;
