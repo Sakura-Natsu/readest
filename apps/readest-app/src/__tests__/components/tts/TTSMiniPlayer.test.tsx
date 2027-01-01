@@ -490,6 +490,17 @@ describe('TTSMiniPlayer', () => {
     vi.useRealTimers();
   });
 
+  test('shows End of Chapter badge in full style when stop-at-chapter-end is armed', () => {
+    render(<TTSMiniPlayer {...makeProps({ timeoutOption: -1, timeoutTimestamp: 0 })} />);
+    expect(screen.getByText('End of Chapter')).toBeTruthy();
+  });
+
+  test('shows End of Chapter badge in minimal style when stop-at-chapter-end is armed', () => {
+    viewSettingsOverride = { ttsPlayerStyle: 'minimal' };
+    render(<TTSMiniPlayer {...makeProps({ timeoutOption: -1, timeoutTimestamp: 0 })} />);
+    expect(screen.getByText('End of Chapter')).toBeTruthy();
+  });
+
   // Player Style 'full': the pre-#5162 card (0.11.18) with book cover, book
   // title, chapter + timestamps line, and the sentence-only transport.
   test('full style is the default and shows cover, book title, chapter and timestamps', () => {

@@ -56,6 +56,7 @@ vi.mock('@/app/reader/components/tts/TTSMiniPlayer', () => ({
     buffering,
     visible,
     skipInterval,
+    timeoutOption,
     onHighlight,
     onPointerHoverChange,
   }: {
@@ -63,6 +64,7 @@ vi.mock('@/app/reader/components/tts/TTSMiniPlayer', () => ({
     buffering: boolean;
     visible: boolean;
     skipInterval?: number;
+    timeoutOption?: number;
     onHighlight?: () => void;
     onPointerHoverChange: (inside: boolean) => void;
   }) => (
@@ -70,6 +72,7 @@ vi.mock('@/app/reader/components/tts/TTSMiniPlayer', () => ({
       data-testid='mini-player'
       data-visible={String(visible)}
       data-skip={skipInterval ?? 'none'}
+      data-timeout-option={String(timeoutOption ?? 0)}
       aria-busy={buffering}
       onClick={onExpand}
       onPointerEnter={() => onPointerHoverChange(true)}
@@ -344,5 +347,11 @@ describe('TTSControl', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test('forwards timeoutOption to the mini player', () => {
+    Object.assign(ttsState, { timeoutOption: -1 });
+    render(<TTSControl bookKey='b1' gridInsets={gridInsets} />);
+    expect(screen.getByTestId('mini-player').getAttribute('data-timeout-option')).toBe('-1');
   });
 });

@@ -222,6 +222,14 @@ pub struct PlayoutPositionResponse {
     pub received_bytes: Option<i64>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSleepTimerRequest {
+    /// Epoch timestamp in milliseconds when playback should stop.
+    /// `<= 0` cancels any armed native sleep timer.
+    pub fires_at_ms: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +352,15 @@ mod tests {
         assert!(minimal_json.get("playbackRate").is_none());
         assert!(minimal_json.get("skipBackwardSec").is_none());
         assert!(minimal_json.get("skipForwardSec").is_none());
+    }
+
+    #[test]
+    fn set_sleep_timer_keeps_fires_at_ms() {
+        let request: SetSleepTimerRequest = serde_json::from_value(serde_json::json!({
+            "firesAtMs": 1_767_225_600_000_i64,
+        }))
+        .unwrap();
+        let forwarded = serde_json::to_value(&request).unwrap();
+        assert_eq!(forwarded["firesAtMs"], 1_767_225_600_000_i64);
     }
 }

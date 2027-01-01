@@ -218,4 +218,10 @@ impl<R: Runtime> NativeTts<R> {
             Err(crate::Error::UnsupportedPlatformError)
         }
     }
+    pub fn set_sleep_timer(&self, _payload: SetSleepTimerRequest) -> crate::Result<()> {
+        Ok(())
+    }
+    pub fn cancel_sleep_timer(&self) -> crate::Result<()> {
+        Ok(())
+    }
 }

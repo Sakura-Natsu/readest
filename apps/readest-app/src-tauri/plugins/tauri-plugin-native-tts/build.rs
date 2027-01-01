@@ -17,6 +17,8 @@ const COMMANDS: &[&str] = &[
     "playout_enqueue",
     "playout_control",
     "playout_position",
+    "set_sleep_timer",
+    "cancel_sleep_timer",
     "register_listener",
     "remove_listener",
     "check_permissions",

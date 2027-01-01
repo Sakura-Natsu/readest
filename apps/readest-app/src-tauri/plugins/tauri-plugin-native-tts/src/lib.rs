@@ -61,7 +61,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::update_carplay_state,
             commands::take_cold_playback,
             commands::playout_enqueue,
-            commands::playout_position $(, $extra)*]
+            commands::playout_position,
+            commands::set_sleep_timer,
+            commands::cancel_sleep_timer $(, $extra)*]
         };
     }
     let builder = Builder::new("native-tts");

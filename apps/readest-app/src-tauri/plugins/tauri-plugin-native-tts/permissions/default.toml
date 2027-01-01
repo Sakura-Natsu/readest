@@ -19,6 +19,8 @@ permissions = [
   "allow-playout-enqueue",
   "allow-playout-control",
   "allow-playout-position",
+  "allow-set-sleep-timer",
+  "allow-cancel-sleep-timer",
   "allow-register-listener",
   "allow-remove-listener",
   "allow-check-permissions",

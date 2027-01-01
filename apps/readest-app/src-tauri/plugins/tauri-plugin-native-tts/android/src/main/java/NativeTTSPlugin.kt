@@ -127,6 +127,11 @@ class SetMediaSessionActiveArgs {
 }
 
 @InvokeArg
+class SetSleepTimerArgs {
+  var firesAtMs: Long? = null
+}
+
+@InvokeArg
 class PlayoutControlArgs {
     var action: String? = null
     var rate: Double? = null
@@ -739,6 +744,13 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
                 // from the prior book must not deactivate this replacement.
                 MediaPlaybackService.requestActivation(args.sessionId, args.bookHash)
                 MediaPlaybackService.setPluginEventTrigger { event, data -> trigger(event, data) }
+                MediaPlaybackService.sleepTimerStopAudio = {
+                    activity.runOnUiThread {
+                        abortPlayout()
+                        textToSpeech?.stop()
+                        isSpeaking.set(false)
+                    }
+                }
                 // Persist the book so the Android Auto browse tree can offer a
                 // "Resume last book" entry after the process is cold.
                 args.bookHash?.let {
@@ -765,6 +777,40 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
                 MediaPlaybackService.requestDeactivation(args.sessionId)
             }
             invoke.reject("Failed to set media session active state: ${e.message}")
+        }
+    }
+
+    @Command
+    fun set_sleep_timer(invoke: Invoke) {
+        val args = invoke.parseArgs(SetSleepTimerArgs::class.java)
+        val firesAtMs = args.firesAtMs ?: 0L
+        try {
+            MediaPlaybackService.setPluginEventTrigger { event, data -> trigger(event, data) }
+            MediaPlaybackService.sleepTimerStopAudio = {
+                activity.runOnUiThread {
+                    abortPlayout()
+                    textToSpeech?.stop()
+                    isSpeaking.set(false)
+                }
+            }
+            if (firesAtMs <= 0L) {
+                MediaPlaybackService.cancelSleepTimer(activity)
+            } else {
+                MediaPlaybackService.scheduleSleepTimer(activity, firesAtMs)
+            }
+            invoke.resolve()
+        } catch (e: Exception) {
+            invoke.reject("Failed to set sleep timer: ${e.message}")
+        }
+    }
+
+    @Command
+    fun cancel_sleep_timer(invoke: Invoke) {
+        try {
+            MediaPlaybackService.cancelSleepTimer(activity)
+            invoke.resolve()
+        } catch (e: Exception) {
+            invoke.reject("Failed to cancel sleep timer: ${e.message}")
         }
     }
 
@@ -1127,6 +1173,8 @@ class NativeTTSPlugin(private val activity: Activity) : Plugin(activity) {
     fun destroy() {
         try {
             cancelIdleTimer()
+            MediaPlaybackService.cancelSleepTimer(activity)
+            MediaPlaybackService.sleepTimerStopAudio = null
 
             MediaPlaybackService.requestDeactivation()
             MediaPlaybackService.setPluginEventTrigger(null)
