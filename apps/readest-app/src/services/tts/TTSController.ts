@@ -74,9 +74,11 @@ import { getOSPlatform } from '@/utils/misc';
 import { isValidLang, speechLangCode } from '@/utils/lang';
 import { normalizeLyricText } from '@/utils/ttsLyrics';
 import {
+  buildNormalizedTextMap,
   computeWordOffsets,
   getTextSubRange,
   rangeTextExcludingInert,
+  rawToNormIndex,
   TTSWordOffset,
 } from './wordHighlight';
 import {
@@ -3788,14 +3790,19 @@ export class TTSController extends EventTarget {
     const lastWord = words.at(-1);
     if (lastWord) return lastWord.end;
     const sentence = rangeTextExcludingInert(range);
-    const [part] = computeWordOffsets(sentence, [text], wordsFrom);
+    const options = { skipInlineAnnotations: this.#skipInlineAnnotations };
+    const [part] = computeWordOffsets(sentence, [text], wordsFrom, options);
     if (part) return part.end;
     // Not found where the spoken text has other punctuation than the page's (a
     // comma for a dash): as many letters on.
+    const { text: normalized, rawIndices } = buildNormalizedTextMap(sentence, options);
+    const normFrom = rawToNormIndex(rawIndices, wordsFrom);
     const letter = /[\p{L}\p{N}]/gu;
     const count = text.match(letter)?.length ?? 0;
-    const last = [...sentence.slice(wordsFrom).matchAll(letter)].slice(0, count).at(-1);
-    return last ? wordsFrom + last.index + last[0].length : wordsFrom;
+    const last = [...normalized.slice(normFrom).matchAll(letter)].slice(0, count).at(-1);
+    if (!last) return wordsFrom;
+    const normEnd = normFrom + last.index + last[0].length;
+    return rawIndices[normEnd - 1]! + 1;
   }
 
   dispatchSpeakMark(
@@ -3826,7 +3833,9 @@ export class TTSController extends EventTarget {
         // forces sentence granularity we keep the sentence highlight, so don't
         // suppress it.
         const wordMode =
-          this.ttsClient.getCapabilities().wordBoundaries && this.#highlightGranularity === 'word';
+          hasWords &&
+          this.ttsClient.getCapabilities().wordBoundaries &&
+          this.#highlightGranularity === 'word';
         this.#suppressMarkHighlight = wordMode;
         const range = this.#getTts()?.setMark(mark.name);
         this.#suppressMarkHighlight = false;
@@ -3850,6 +3859,8 @@ export class TTSController extends EventTarget {
           // The previous sentence's last word is no longer sounding.
           this.#getSpeakingContent()?.overlayer?.remove(HIGHLIGHT_KEY);
           this.#drawSentenceTint(range);
+        } else if (range) {
+          this.#getSpeakingContent()?.overlayer?.remove(SENTENCE_KEY);
         }
         if (this.#sectionTimeline && range) {
           // Keep the timeline honest as measurements land, then locate the
@@ -3960,7 +3971,8 @@ export class TTSController extends EventTarget {
     if (
       (this.state === 'playing' || this.sentenceTint) &&
       this.ttsClient.getCapabilities().wordBoundaries &&
-      this.#highlightGranularity === 'word'
+      this.#highlightGranularity === 'word' &&
+      this.#markHasWords
     ) {
       const range = this.#getTts()?.getLastRange();
       if (range) this.#drawSentenceTint(range);
@@ -4077,7 +4089,9 @@ export class TTSController extends EventTarget {
     if (!range) return;
     this.#speakWordBaseRange = range;
     const matchText = rangeTextExcludingInert(range);
-    this.#speakWordOffsets = computeWordOffsets(matchText, words, this.#speakPart?.wordsFrom);
+    this.#speakWordOffsets = computeWordOffsets(matchText, words, this.#speakPart?.wordsFrom, {
+      skipInlineAnnotations: this.#skipInlineAnnotations,
+    });
     this.#speakWordRanges = [];
     if (words.length === 0) {
       // No word boundaries for this chunk: the sentence highlight was

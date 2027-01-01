@@ -4,7 +4,7 @@ interface TextSlice {
   end: number;
 }
 
-interface TextRange {
+export interface TextRange {
   start: number;
   end: number;
 }
@@ -20,7 +20,7 @@ const INLINE_READING = new RegExp(
   'gu',
 );
 
-const getAnnotationRanges = (text: string): TextRange[] =>
+export const getAnnotationRanges = (text: string): TextRange[] =>
   Array.from(text.matchAll(INLINE_READING), (match) => ({
     start: match.index + (match[1] ?? match[2])!.length,
     end: match.index + match[0].length,

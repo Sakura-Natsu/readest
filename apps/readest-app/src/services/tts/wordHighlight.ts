@@ -5,10 +5,22 @@
 // later words still align.
 
 import { isMutedRubyNode } from '@/utils/ruby';
+import { getAnnotationRanges } from './inlineAnnotations';
 
 export interface TTSWordOffset {
   start: number;
   end: number;
+}
+
+export interface WordMatchOptions {
+  skipInlineAnnotations?: boolean;
+}
+
+export interface NormalizedTextMap {
+  /** Normalized text matched against spoken word boundaries. */
+  text: string;
+  /** For each UTF-16 index i in `text`, `rawIndices[i]` is its index in the raw DOM text. */
+  rawIndices: number[];
 }
 
 // Edge TTS word-boundary offsets are in 100-nanosecond ticks.
@@ -53,34 +65,111 @@ export const rangeTextExcludingInert = (base: Range): string => {
   return out;
 };
 
+// Build a normalized string for word-boundary matching along with a UTF-16
+// character index map back to raw non-inert DOM offsets. Strips:
+// - parenthesized CJK reading annotations when skipInlineAnnotations is enabled
+// - soft hyphens (U+00AD)
+// - PDF line-wrap hyphens (- / U+2010) preceded by a letter and followed by a
+//   lowercase continuation (matching foliate-js joinPDFLines), while keeping
+//   hyphens before capitalized words (e.g. Javier-Castellanos, post-Marxist).
+export const buildNormalizedTextMap = (
+  raw: string,
+  options?: WordMatchOptions,
+): NormalizedTextMap => {
+  const annotations = options?.skipInlineAnnotations ? getAnnotationRanges(raw) : [];
+  let annIdx = 0;
+  let out = '';
+  const rawIndices: number[] = [];
+
+  for (let i = 0; i < raw.length; i++) {
+    while (annIdx < annotations.length && annotations[annIdx]!.end <= i) {
+      annIdx++;
+    }
+    const ann = annotations[annIdx];
+    if (ann && i >= ann.start && i < ann.end) {
+      i = ann.end - 1;
+      continue;
+    }
+
+    const ch = raw[i]!;
+    if (ch === '\u00AD') continue;
+
+    if ((ch === '-' || ch === '\u2010') && /\p{L}$/u.test(out.slice(-2))) {
+      let next = i + 1;
+      if (raw[next] === '\r' || raw[next] === '\n') {
+        while (next < raw.length && (raw[next] === '\r' || raw[next] === '\n')) next++;
+        while (next < raw.length && (raw[next] === ' ' || raw[next] === '\t')) next++;
+      }
+      while (next < raw.length && raw[next] === '\u00AD') next++;
+      if (next < raw.length && /^\p{Ll}/u.test(raw.slice(next, next + 2))) {
+        i = next - 1;
+        continue;
+      }
+    }
+
+    out += ch;
+    rawIndices.push(i);
+  }
+
+  return { text: out, rawIndices };
+};
+
+/** Map a raw DOM offset to the first normalized index at or after it. */
+export const rawToNormIndex = (rawIndices: number[], rawOffset: number): number => {
+  if (rawOffset <= 0) return 0;
+  let low = 0;
+  let high = rawIndices.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (rawIndices[mid]! < rawOffset) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low;
+};
+
 export const computeWordOffsets = (
   text: string,
   words: string[],
   from = 0,
+  options?: WordMatchOptions,
 ): (TTSWordOffset | null)[] => {
+  const { text: normText, rawIndices } = buildNormalizedTextMap(text, options);
   const offsets: (TTSWordOffset | null)[] = [];
-  let cursor = from;
+  let cursor = rawToNormIndex(rawIndices, from);
   for (const word of words) {
     const trimmed = word.trim();
     if (!trimmed) {
       offsets.push(null);
       continue;
     }
-    let index = text.indexOf(trimmed, cursor);
-    let length = trimmed.length;
-    if (/\s/.test(trimmed)) {
-      // Cached boundaries can come from a copy of the sentence with other
-      // whitespace in it ("de ex." with a no-break space).
-      const words = trimmed.split(/\s+/).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-      const match = new RegExp(words.join('\\s+')).exec(text.slice(cursor));
-      index = match ? cursor + match.index : -1;
-      length = match?.[0].length ?? 0;
-    }
-    if (index === -1) {
+    const normalizedWord = buildNormalizedTextMap(trimmed).text;
+    if (!normalizedWord) {
       offsets.push(null);
       continue;
     }
-    offsets.push({ start: index, end: index + length });
+    let index = normText.indexOf(normalizedWord, cursor);
+    let length = normalizedWord.length;
+    if (/\s/.test(normalizedWord)) {
+      // Cached boundaries can come from a copy of the sentence with other
+      // whitespace in it ("de ex." with a no-break space).
+      const parts = normalizedWord
+        .split(/\s+/)
+        .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+      const match = new RegExp(parts.join('\\s+')).exec(normText.slice(cursor));
+      index = match ? cursor + match.index : -1;
+      length = match?.[0].length ?? 0;
+    }
+    if (index === -1 || length === 0) {
+      offsets.push(null);
+      continue;
+    }
+    offsets.push({
+      start: rawIndices[index]!,
+      end: rawIndices[index + length - 1]! + 1,
+    });
     cursor = index + length;
   }
   return offsets;
