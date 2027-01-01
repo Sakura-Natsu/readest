@@ -89,6 +89,7 @@ fn main() {
             "spawn_fresh_browser",
             "verify_update_signature",
             "install_nightly_update",
+            "launch_verified_update",
             "localsend_start",
             "localsend_stop",
             "localsend_get_status",

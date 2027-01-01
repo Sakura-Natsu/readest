@@ -52,11 +52,27 @@ describe('every registered app command is declared and granted', () => {
   });
 
   it('grants each command to local app windows', () => {
-    const granted = readCapabilityPermissions('default.json');
+    const granted = [
+      ...readCapabilityPermissions('default.json'),
+      ...readCapabilityPermissions('updater.json'),
+    ];
     const missing = registeredCommands.filter(
       (command) => !granted.includes(`allow-${command.replaceAll('_', '-')}`),
     );
     expect(missing).toEqual([]);
+  });
+
+  it('scopes launch_verified_update strictly to the updater window capability', () => {
+    expect(manifestCommands).toContain('launch_verified_update');
+    expect(readCapabilityPermissions('default.json')).not.toContain('allow-launch-verified-update');
+    expect(readCapabilityPermissions('webdriver-remote.json')).not.toContain(
+      'allow-launch-verified-update',
+    );
+    expect(readCapabilityPermissions('updater.json')).toContain('allow-launch-verified-update');
+    const updaterCap = JSON.parse(
+      readFileSync(resolve(process.cwd(), 'src-tauri/capabilities/updater.json'), 'utf-8'),
+    ) as { windows: string[] };
+    expect(updaterCap.windows).toEqual(['updater']);
   });
 });
 

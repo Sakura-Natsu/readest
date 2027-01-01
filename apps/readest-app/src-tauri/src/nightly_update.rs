@@ -85,6 +85,176 @@ fn verify_signature_impl(data: &[u8], signature: &str, pub_key: &str) -> bool {
     public_key.verify(data, &sig, true).is_ok()
 }
 
+/// Validates that `path` resolves to an existing regular file strictly inside
+/// one of `allowed_dirs` after canonicalization (blocking relative paths, `..`
+/// traversal, and symlinks escaping the allowlisted directory), then verifies
+/// its bytes against `signature` using `pub_key`.
+#[cfg(any(desktop, test))]
+fn validate_and_verify_update_path(
+    path: &std::path::Path,
+    allowed_dirs: &[std::path::PathBuf],
+    signature: &str,
+    pub_key: &str,
+) -> std::result::Result<std::path::PathBuf, String> {
+    if signature.trim().is_empty() {
+        return Err("missing update signature".into());
+    }
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("update path must be absolute without parent traversal".into());
+    }
+
+    let canonical_path =
+        std::fs::canonicalize(path).map_err(|e| format!("failed to resolve update path: {e}"))?;
+    if !canonical_path.is_file() {
+        return Err("update path is not a regular file".into());
+    }
+
+    let canonical_allowed: Vec<std::path::PathBuf> = allowed_dirs
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .collect();
+    let in_allowed_dir = canonical_allowed
+        .iter()
+        .any(|dir| canonical_path.starts_with(dir) && canonical_path != *dir);
+    if !in_allowed_dir {
+        return Err("update path is outside the allowlisted update directory".into());
+    }
+
+    let data =
+        std::fs::read(&canonical_path).map_err(|e| format!("failed to read update file: {e}"))?;
+    if !verify_signature_impl(&data, signature, pub_key) {
+        return Err("update signature verification failed".into());
+    }
+
+    Ok(canonical_path)
+}
+
+#[cfg(desktop)]
+fn embedded_updater_pubkey<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> std::result::Result<String, String> {
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "updater public key is not configured".into())
+}
+
+#[cfg(desktop)]
+fn allowed_update_dirs<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Vec<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app;
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+            .into_iter()
+            .collect()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use tauri::Manager;
+        [
+            app.path().app_cache_dir().ok(),
+            app.path().desktop_dir().ok(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = app;
+        Vec::new()
+    }
+}
+
+/// Verifies a downloaded portable executable (Windows) or AppImage (Linux)
+/// against the embedded updater minisign public key and allowlisted update
+/// directories, then spawns it directly without invoking a shell interpreter.
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn launch_verified_update<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    path: String,
+    signature: String,
+) -> std::result::Result<(), String> {
+    let pub_key = embedded_updater_pubkey(&app)?;
+    let allowed_dirs = allowed_update_dirs(&app);
+    let target = std::path::PathBuf::from(&path);
+
+    let canonical_path = tokio::task::spawn_blocking(move || {
+        validate_and_verify_update_path(&target, &allowed_dirs, &signature, &pub_key)
+    })
+    .await
+    .map_err(|e| format!("failed to join update verification task: {e}"))??;
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+        std::process::Command::new(&canonical_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .map_err(|e| format!("failed to launch verified update: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        let mut perms = std::fs::metadata(&canonical_path)
+            .map_err(|e| format!("failed to read update file metadata: {e}"))?
+            .permissions();
+        perms.set_mode(perms.mode() | 0o111);
+        std::fs::set_permissions(&canonical_path, perms)
+            .map_err(|e| format!("failed to mark update executable: {e}"))?;
+
+        extern "C" {
+            fn setsid() -> i32;
+        }
+
+        let mut cmd = std::process::Command::new(&canonical_path);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // SAFETY: `setsid` is async-signal-safe per POSIX and places the child
+        // in its own session so it survives the current process exiting.
+        unsafe {
+            cmd.pre_exec(|| {
+                if setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn()
+            .map_err(|e| format!("failed to launch verified update: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = canonical_path;
+        Err("launch_verified_update is only supported on Windows and Linux".into())
+    }
+}
+
 /// Progress event streamed to the JS install dialog over an IPC `Channel`.
 #[cfg(desktop)]
 #[derive(Clone, serde::Serialize)]
@@ -160,7 +330,32 @@ pub async fn install_nightly_update<R: tauri::Runtime>(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_update_newer, verify_signature_impl};
+    use super::{is_update_newer, validate_and_verify_update_path, verify_signature_impl};
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "readest-nightly-update-test-{label}-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     // Fixtures generated with a THROWAWAY minisign keypair (`tauri signer
     // generate`/`sign`) over the exact bytes in TEST_DATA. The private key was
@@ -171,6 +366,141 @@ mod tests {
     const TEST_DATA: &[u8] = b"readest-nightly-verify-test\n";
     const TEST_PUBKEY_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZFQTAxMjIzNUEwRkE0OUIKUldTYnBBOWFJeEtnL2x4Q3dKR3dSWVJCY3dLNXdCR1l4d1YyVkhaZUppOVVNVm1kOGprbU85bTMK";
     const TEST_SIG_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTYnBBOWFJeEtnL3RvRC83dEJEUXZONVFZM1hranhKTUZxQzllR2lGWnNjckZMbCtOa3RXMi80aFdDYUNDUkdOa0NqUjJUQkZDL2dqaUVTeURlNzI0cW1BcUlZY2ZsOGcwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzgxNDE0MzExCWZpbGU6bnYuYmluCkQzajlpbVZPOXVDYXdna2JBVWZ0TTE4K1d1cWdEYWVYQzVraGh4U1ZuOGNSTDZaOU5zV093OEVDajBvV0JydVV5VGY2K0tkb0hBbGJHYWprK0NsNUN3PT0K";
+
+    #[test]
+    fn launch_validation_accepts_signed_file_in_allowlisted_dir() {
+        let allowed = TempDir::new("allowed");
+        let artifact = allowed.path().join("Readest_1.0.0_x86_64.AppImage");
+        std::fs::write(&artifact, TEST_DATA).unwrap();
+
+        let canonical = validate_and_verify_update_path(
+            &artifact,
+            &[allowed.path().to_path_buf()],
+            TEST_SIG_B64,
+            TEST_PUBKEY_B64,
+        )
+        .expect("signed artifact inside allowlisted dir must pass");
+        assert_eq!(canonical, std::fs::canonicalize(&artifact).unwrap());
+    }
+
+    #[test]
+    fn launch_validation_rejects_path_outside_allowlisted_dir() {
+        let allowed = TempDir::new("allowed-outside");
+        let outside = TempDir::new("outside");
+        let artifact = outside.path().join("Readest_1.0.0_x86_64.AppImage");
+        std::fs::write(&artifact, TEST_DATA).unwrap();
+
+        let err = validate_and_verify_update_path(
+            &artifact,
+            &[allowed.path().to_path_buf()],
+            TEST_SIG_B64,
+            TEST_PUBKEY_B64,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("outside the allowlisted"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_validation_rejects_symlink_escaping_allowlisted_dir() {
+        let allowed = TempDir::new("allowed-symlink");
+        let outside = TempDir::new("outside-symlink");
+        let real_artifact = outside.path().join("Readest_1.0.0_x86_64.AppImage");
+        std::fs::write(&real_artifact, TEST_DATA).unwrap();
+
+        let symlink_path = allowed.path().join("Readest_1.0.0_x86_64.AppImage");
+        std::os::unix::fs::symlink(&real_artifact, &symlink_path).unwrap();
+
+        let err = validate_and_verify_update_path(
+            &symlink_path,
+            &[allowed.path().to_path_buf()],
+            TEST_SIG_B64,
+            TEST_PUBKEY_B64,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("outside the allowlisted"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn launch_validation_rejects_invalid_or_missing_signature() {
+        let allowed = TempDir::new("allowed-sig");
+        let artifact = allowed.path().join("Readest_1.0.0_x86_64.AppImage");
+        std::fs::write(&artifact, TEST_DATA).unwrap();
+
+        let missing_err = validate_and_verify_update_path(
+            &artifact,
+            &[allowed.path().to_path_buf()],
+            "",
+            TEST_PUBKEY_B64,
+        )
+        .unwrap_err();
+        assert!(
+            missing_err.contains("missing"),
+            "unexpected error: {missing_err}"
+        );
+
+        let invalid_err = validate_and_verify_update_path(
+            &artifact,
+            &[allowed.path().to_path_buf()],
+            "not-a-valid-signature",
+            TEST_PUBKEY_B64,
+        )
+        .unwrap_err();
+        assert!(
+            invalid_err.contains("signature verification failed"),
+            "unexpected error: {invalid_err}"
+        );
+
+        // Tampered file content with valid signature must also be rejected.
+        std::fs::write(&artifact, b"tampered-binary").unwrap();
+        let tampered_err = validate_and_verify_update_path(
+            &artifact,
+            &[allowed.path().to_path_buf()],
+            TEST_SIG_B64,
+            TEST_PUBKEY_B64,
+        )
+        .unwrap_err();
+        assert!(
+            tampered_err.contains("signature verification failed"),
+            "unexpected error: {tampered_err}"
+        );
+    }
+
+    #[test]
+    fn launch_validation_rejects_parent_traversal_and_relative_paths() {
+        let allowed = TempDir::new("allowed-traversal");
+        let traversal = allowed.path().join("..").join("Readest.AppImage");
+
+        let traversal_err = validate_and_verify_update_path(
+            &traversal,
+            &[allowed.path().to_path_buf()],
+            TEST_SIG_B64,
+            TEST_PUBKEY_B64,
+        )
+        .unwrap_err();
+        assert!(
+            traversal_err.contains("parent traversal"),
+            "unexpected error: {traversal_err}"
+        );
+
+        let relative_err = validate_and_verify_update_path(
+            std::path::Path::new("Readest.AppImage"),
+            &[allowed.path().to_path_buf()],
+            TEST_SIG_B64,
+            TEST_PUBKEY_B64,
+        )
+        .unwrap_err();
+        assert!(
+            relative_err.contains("absolute"),
+            "unexpected error: {relative_err}"
+        );
+    }
 
     #[test]
     fn verify_accepts_valid_signature() {
