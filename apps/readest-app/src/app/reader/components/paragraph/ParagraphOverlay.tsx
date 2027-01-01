@@ -18,6 +18,7 @@ import {
   ParagraphPresentation,
 } from '@/utils/paragraphPresentation';
 import { getTextSubRange, rangeTextExcludingInert } from '@/services/tts/wordHighlight';
+import { expandRangeOverRuby } from '@/utils/ruby';
 import { getSectionIndex } from '@/utils/cfi';
 import { isRangeLike } from '@/utils/range';
 import { getHighlightColorHex } from '../../utils/annotatorUtil';
@@ -621,7 +622,7 @@ const ParagraphOverlay: React.FC<ParagraphOverlayProps> = ({
       clear();
       return clear;
     }
-    registry.set(TTS_HIGHLIGHT_NAME, new Highlight(range));
+    registry.set(TTS_HIGHLIGHT_NAME, new Highlight(expandRangeOverRuby(range)));
     return clear;
   }, [ttsHighlight, focusIndex, paragraphs]);
 

@@ -85,6 +85,7 @@ export const sanitizeBookFragment = (html: string) =>
   DOMPurify.sanitize(html, {
     FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'input'],
     FORBID_ATTR: ['srcdoc'],
+    ADD_ATTR: ['cfi-inert', 'cfi-skip'],
     ALLOWED_URI_REGEXP: FRAGMENT_URI_REGEXP,
   });
 

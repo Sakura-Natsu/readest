@@ -1224,4 +1224,77 @@ describe('RSVPController', () => {
       expect(controller.currentState.currentIndex).toBe(0);
     });
   });
+
+  describe('ruby and cfi-inert filtering', () => {
+    test('skips <rt>, <rp>, <rtc>, and [cfi-inert] elements while keeping base kanji and words', () => {
+      const doc = document.implementation.createHTMLDocument('ruby');
+      doc.body.innerHTML =
+        '<p>私の<ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp><rtc>extra</rtc></ruby>と' +
+        '<ruby cfi-skip="">manuals<rt cfi-inert="">マニュアル</rt></ruby>' +
+        '<span cfi-inert=""> gloss</span>です</p>';
+
+      const view = {
+        renderer: {
+          primaryIndex: 0,
+          getContents: vi.fn().mockReturnValue([{ doc, index: 0 }]),
+        },
+        book: { toc: [] },
+        language: { isCJK: true },
+        tts: null,
+        getCFI: vi.fn().mockReturnValue('epubcfi(/6/2!/4/2/1:0)'),
+        resolveCFI: vi.fn().mockReturnValue(null),
+      } as unknown as FoliateView;
+
+      const controller = new RSVPController(view, 'ruby-filter-book');
+      controller.start();
+
+      const texts = controller.currentState.words.map((w) => w.text);
+      expect(texts.join('')).toContain('漢字');
+      expect(texts).toContain('manuals');
+      expect(texts.join('')).not.toContain('かんじ');
+      expect(texts.join('')).not.toContain('(');
+      expect(texts.join('')).not.toContain('extra');
+      expect(texts.join('')).not.toContain('マニュアル');
+      expect(texts.join('')).not.toContain('gloss');
+    });
+
+    test('syncToCfi aligns an expanded <ruby> CFI onto the base kanji word', () => {
+      const doc = document.implementation.createHTMLDocument('ruby-sync');
+      doc.body.innerHTML = '<p>私の<ruby>漢字<rt>かんじ</rt></ruby>です</p>';
+      const ruby = doc.querySelector('ruby')!;
+
+      const resolveCFI = vi.fn().mockImplementation((cfi: string) => {
+        if (cfi !== 'epubcfi(/6/2!/4/2/2)') return null;
+        return {
+          index: 0,
+          anchor: (d: Document) => {
+            const r = d.createRange();
+            r.setStartBefore(ruby);
+            r.setEndAfter(ruby);
+            return r;
+          },
+        };
+      });
+
+      const view = {
+        renderer: {
+          primaryIndex: 0,
+          getContents: vi.fn().mockReturnValue([{ doc, index: 0 }]),
+        },
+        book: { toc: [] },
+        language: { isCJK: true },
+        tts: null,
+        getCFI: vi.fn().mockReturnValue('epubcfi(/6/2!/4/2/1:0)'),
+        resolveCFI,
+      } as unknown as FoliateView;
+
+      const controller = new RSVPController(view, 'ruby-sync-book');
+      controller.start();
+
+      const ok = controller.syncToCfi('epubcfi(/6/2!/4/2/2)');
+      expect(ok).toBe(true);
+      const current = controller.currentState.words[controller.currentState.currentIndex]!;
+      expect(current.text).toContain('漢');
+    });
+  });
 });

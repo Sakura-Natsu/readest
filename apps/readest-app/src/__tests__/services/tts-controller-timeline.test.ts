@@ -703,4 +703,31 @@ describe('TTSController section manifest with a scene break', () => {
     await vi.waitFor(() => expect(getMeasuredDuration(VOICE, S2)).toBe(7));
     expect(getMeasuredDuration(VOICE, SEPARATOR)).toBeUndefined();
   });
+
+  test('ensureTimeline keys ruby and WordLens glossed sentences on spoken text for measured durations', async () => {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(
+      '<!DOCTYPE html><html lang="ja"><body>' +
+        '<p id="ja"><ruby>漢字<rt>かんじ</rt></ruby>を読む。</p>' +
+        '<p id="wl">The <ruby cfi-skip="">manuals<rt cfi-inert="">マニュアル</rt></ruby> help.</p>' +
+        '<p id="py"><ruby>中文<rt>zhōngwén</rt></ruby>很好。</p>' +
+        '</body></html>',
+      'text/html',
+    );
+    const makeFullRange = (id: string) => {
+      const r = doc.createRange();
+      r.selectNodeContents(doc.getElementById(id)!);
+      return r;
+    };
+    sentenceRanges = [makeFullRange('ja'), makeFullRange('wl'), makeFullRange('py')];
+
+    recordMeasuredDuration(VOICE, 'かんじを読む。', 3.5);
+    recordMeasuredDuration(VOICE, 'The manuals help.', 2.5);
+    recordMeasuredDuration(VOICE, '中文很好。', 4.0);
+
+    const timeline = await controller.ensureTimeline();
+    expect(timeline).not.toBeNull();
+    expect(timeline!.getDuration()).toBeCloseTo(10.0, 5);
+    expect(timeline!.getMeasuredFraction()).toBe(1);
+  });
 });

@@ -2102,4 +2102,76 @@ describe('paragraph mode highlights (#6200)', () => {
     expect(texts).toContain('brave');
     expect(texts.filter((t) => t === 'e')).toHaveLength(3);
   });
+
+  it('expands Japanese kana <rt> TTS highlights over the visible <ruby> element', async () => {
+    const doc = createDoc('<p>私の<ruby>漢字<rt>かんじ</rt></ruby>です</p>');
+    const paragraph = doc.querySelector('p')!;
+    const range = doc.createRange();
+    range.selectNodeContents(paragraph);
+
+    render(
+      <ParagraphOverlay
+        bookKey={overlayBookKey}
+        viewSettings={{ writingMode: 'horizontal-tb', vertical: false, rtl: false } as never}
+      />,
+    );
+    await act(async () => {
+      await eventDispatcher.dispatch('paragraph-focus', {
+        bookKey: overlayBookKey,
+        range,
+        presentation,
+      });
+    });
+    await act(async () => {
+      await eventDispatcher.dispatch('paragraph-tts-highlight', {
+        bookKey: overlayBookKey,
+        start: 2,
+        end: 5,
+      });
+    });
+
+    await waitFor(() =>
+      expect(painted().some((entry) => entry.name === 'readest-tts-paragraph')).toBe(true),
+    );
+    const ttsEntry = painted().find((entry) => entry.name === 'readest-tts-paragraph')!;
+    expect(ttsEntry.texts).toEqual(['漢字かんじ']);
+    expect(ttsEntry.inClone).toBe(true);
+  });
+
+  it('keeps WordLens [cfi-inert] gloss TTS highlights on the base word without ruby expansion', async () => {
+    const doc = createDoc(
+      '<p>The <ruby cfi-skip="">manuals<rt cfi-inert="">マニュアル</rt></ruby> help.</p>',
+    );
+    const paragraph = doc.querySelector('p')!;
+    const range = doc.createRange();
+    range.selectNodeContents(paragraph);
+
+    render(
+      <ParagraphOverlay
+        bookKey={overlayBookKey}
+        viewSettings={{ writingMode: 'horizontal-tb', vertical: false, rtl: false } as never}
+      />,
+    );
+    await act(async () => {
+      await eventDispatcher.dispatch('paragraph-focus', {
+        bookKey: overlayBookKey,
+        range,
+        presentation,
+      });
+    });
+    await act(async () => {
+      await eventDispatcher.dispatch('paragraph-tts-highlight', {
+        bookKey: overlayBookKey,
+        start: 4,
+        end: 11,
+      });
+    });
+
+    await waitFor(() =>
+      expect(painted().some((entry) => entry.name === 'readest-tts-paragraph')).toBe(true),
+    );
+    const ttsEntry = painted().find((entry) => entry.name === 'readest-tts-paragraph')!;
+    expect(ttsEntry.texts).toEqual(['manuals']);
+    expect(ttsEntry.inClone).toBe(true);
+  });
 });

@@ -1208,7 +1208,7 @@ export class TTSController extends EventTarget {
         return;
       }
       try {
-        const cfi = this.view.getCFI(index, expandRangeOverRuby(range));
+        const cfi = this.#getRangeCfi(index, range);
         const visibleRange = this.view.resolveCFI(cfi).anchor(doc);
         // A stale range (re-applied after a relocate that changed the section
         // content) resolves to nothing in the current doc; overlayer.add would
@@ -1534,7 +1534,7 @@ export class TTSController extends EventTarget {
         this.#ttsNodeFilter,
         this.#ttsGranularity,
       )) {
-        const text = entry.range.toString();
+        const text = rangeTextExcludingInert(entry.range);
         sentences.push({
           ...entry,
           text: this.#skipInlineAnnotations ? stripInlineReadingAnnotations(text) : text,
@@ -3865,14 +3865,14 @@ export class TTSController extends EventTarget {
           this.ttsClient.getCapabilities().textHighlight === false
             ? (this.#getCurrentPlaybackRange() ?? range)
             : range;
-        const cfi = this.view.getCFI(this.#ttsSectionIndex, playbackRange);
+        const cfi = this.#getRangeCfi(this.#ttsSectionIndex, playbackRange);
         // A chapter-only pairing highlights a one-character reading dot, but the
         // view needs the whole sounding sentence to know where the page cuts it
         // off (followSentenceAcrossPages). Carry that range's cfi too; it is the
         // mark range itself when the client highlights the full text, so no
         // extra work for synthesized voices or exact Media Overlays.
         const sentenceCfi =
-          playbackRange === range ? cfi : this.view.getCFI(this.#ttsSectionIndex, range);
+          playbackRange === range ? cfi : this.#getRangeCfi(this.#ttsSectionIndex, range);
         this.dispatchEvent(
           new CustomEvent('tts-highlight-mark', { detail: { cfi, sentenceCfi, range } }),
         );
@@ -3916,7 +3916,7 @@ export class TTSController extends EventTarget {
       return;
     }
     try {
-      const cfi = this.view.getCFI(content.index, expandRangeOverRuby(range));
+      const cfi = this.#getRangeCfi(content.index, range);
       const visibleRange = this.view.resolveCFI(cfi).anchor(content.doc);
       if (!visibleRange) return;
       this.#aheadSentence = visibleRange;
@@ -4009,13 +4009,17 @@ export class TTSController extends EventTarget {
     }
   }
 
+  #getRangeCfi(sectionIndex: number, range: Range): string {
+    return this.view.getCFI(sectionIndex, expandRangeOverRuby(range));
+  }
+
   getCurrentHighlightCfi(): string | null {
     if (!this.#attached) return null;
     if (!this.#wordHighlightActive || !this.#lastSpeakWordRange || this.#ttsSectionIndex < 0) {
       return null;
     }
     try {
-      return this.view.getCFI(this.#ttsSectionIndex, this.#lastSpeakWordRange) || null;
+      return this.#getRangeCfi(this.#ttsSectionIndex, this.#lastSpeakWordRange) || null;
     } catch {
       return null;
     }
@@ -4031,7 +4035,7 @@ export class TTSController extends EventTarget {
     const range = this.#getCurrentPlaybackRange();
     if (!range) return null;
     try {
-      return this.view.getCFI(this.#ttsSectionIndex, range) || null;
+      return this.#getRangeCfi(this.#ttsSectionIndex, range) || null;
     } catch {
       return null;
     }
@@ -4047,7 +4051,7 @@ export class TTSController extends EventTarget {
     if (this.#ttsSectionIndex < 0) return;
     if (this.#wordHighlightActive && this.#lastSpeakWordRange) {
       try {
-        const cfi = this.view.getCFI(this.#ttsSectionIndex, this.#lastSpeakWordRange);
+        const cfi = this.#getRangeCfi(this.#ttsSectionIndex, this.#lastSpeakWordRange);
         if (cfi) {
           this.#dispatchPosition(cfi, 'word');
           return;
@@ -4057,7 +4061,7 @@ export class TTSController extends EventTarget {
     const range = this.#getCurrentPlaybackRange();
     if (!range) return;
     try {
-      const cfi = this.view.getCFI(this.#ttsSectionIndex, range);
+      const cfi = this.#getRangeCfi(this.#ttsSectionIndex, range);
       if (cfi) this.#dispatchPosition(cfi, 'sentence');
     } catch {}
   }
@@ -4107,7 +4111,7 @@ export class TTSController extends EventTarget {
       // when the word crosses a page boundary, instead of waiting for the next
       // sentence's mark.
       try {
-        const cfi = this.view.getCFI(this.#ttsSectionIndex, range);
+        const cfi = this.#getRangeCfi(this.#ttsSectionIndex, range);
         if (cfi) {
           this.dispatchEvent(new CustomEvent('tts-highlight-word', { detail: { cfi } }));
           this.#dispatchPosition(cfi, 'word');

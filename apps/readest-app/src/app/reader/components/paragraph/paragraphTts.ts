@@ -1,4 +1,5 @@
 import { TTSHighlightOptions } from '@/services/tts/types';
+import { rangeTextExcludingInert } from '@/services/tts/wordHighlight';
 
 // Detail payload for the app-bus `tts-speak` event (see useTTSControl.handleTTSSpeak,
 // which honors a passed `range` + `index`). Paragraph mode starts audio from the
@@ -64,8 +65,8 @@ export const computeParagraphHighlightOffsets = (
     const pre = doc.createRange();
     pre.setStart(paragraphRange.startContainer, paragraphRange.startOffset);
     pre.setEnd(targetRange.startContainer, targetRange.startOffset);
-    const start = pre.toString().length;
-    const length = targetRange.toString().length;
+    const start = rangeTextExcludingInert(pre).length;
+    const length = rangeTextExcludingInert(targetRange).length;
     if (length <= 0) return null;
     return { start, end: start + length };
   } catch {
