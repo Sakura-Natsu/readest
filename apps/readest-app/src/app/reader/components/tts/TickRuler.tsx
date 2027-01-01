@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { ChangeEvent, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
 
 type TickRulerProps = {
   min: number;
@@ -77,6 +77,12 @@ const TickRuler = ({
     keyboardCommitRef.current = setTimeout(commit, 500);
   };
 
+  useEffect(() => {
+    return () => {
+      if (keyboardCommitRef.current) clearTimeout(keyboardCommitRef.current);
+    };
+  }, []);
+
   return (
     <div dir='ltr' className='w-full px-4 py-2'>
       <div className='relative'>
@@ -130,6 +136,7 @@ const TickRuler = ({
           onPointerCancel={commit}
           onMouseUp={commit}
           onTouchEnd={commit}
+          onTouchCancel={commit}
           onKeyUp={handleKeyUp}
           aria-label={ariaLabel}
           aria-valuetext={formatValue(current)}

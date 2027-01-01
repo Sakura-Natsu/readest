@@ -50,6 +50,7 @@ export const useMiniPlayerAutoHide = (
   mounted: boolean,
   buffering = false,
   pointerInside = false,
+  focusInside = false,
 ) => {
   const hoveredBookKey = useReaderStore((s) => s.hoveredBookKey);
   const paragraphBar = useReaderStore((s) => s.paragraphBar);
@@ -57,7 +58,7 @@ export const useMiniPlayerAutoHide = (
 
   useEffect(() => {
     const chromeShown = hoveredBookKey === bookKey || paragraphBar?.bookKey === bookKey;
-    if (!mounted || playerStyle === 'minimal' || chromeShown || pointerInside) {
+    if (!mounted || playerStyle === 'minimal' || chromeShown || pointerInside || focusInside) {
       setVisible(true);
       return;
     }
@@ -67,7 +68,16 @@ export const useMiniPlayerAutoHide = (
     }
     const timeout = setTimeout(() => setVisible(false), LINGER_MS);
     return () => clearTimeout(timeout);
-  }, [mounted, playerStyle, hoveredBookKey, paragraphBar, bookKey, buffering, pointerInside]);
+  }, [
+    mounted,
+    playerStyle,
+    hoveredBookKey,
+    paragraphBar,
+    bookKey,
+    buffering,
+    pointerInside,
+    focusInside,
+  ]);
 
   return visible;
 };

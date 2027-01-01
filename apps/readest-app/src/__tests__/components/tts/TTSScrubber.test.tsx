@@ -123,4 +123,64 @@ describe('TTSScrubber', () => {
     expect(slider.value).toBe('10');
     eventDispatcher.off('toast', onToast);
   });
+
+  test.each([
+    'pointerCancel',
+    'touchCancel',
+    'mouseUp',
+  ] as const)('%s clears drag state and resumes 1-second playback polling', (cancelEvent) => {
+    vi.useFakeTimers();
+    let currentPos = 10;
+    const onGetPlaybackInfo = vi.fn(() => ({
+      position: currentPos,
+      duration: 100,
+      measuredFraction: 0.4,
+    }));
+    const onSeek = vi.fn().mockResolvedValue(undefined);
+    render(
+      <TTSScrubber
+        bookKey='b1'
+        isEink={false}
+        onSeek={onSeek}
+        onGetPlaybackInfo={onGetPlaybackInfo}
+      />,
+    );
+    const slider = screen.getByRole('slider') as HTMLInputElement;
+    fireEvent.change(slider, { target: { value: '45' } });
+    expect(onSeek).not.toHaveBeenCalled();
+
+    // Polling is paused during drag.
+    const callsBeforeCancel = onGetPlaybackInfo.mock.calls.length;
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(onGetPlaybackInfo.mock.calls.length).toBe(callsBeforeCancel);
+
+    fireEvent[cancelEvent](slider);
+    expect(onSeek).toHaveBeenCalledWith(45);
+
+    // Once the 2s seek suppression window passes, live polling resumes.
+    currentPos = 48;
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(onGetPlaybackInfo.mock.calls.length).toBeGreaterThan(callsBeforeCancel);
+    expect(slider.value).toBe('48');
+  });
+
+  test('unmounting within 500ms of a keyboard adjustment cancels the pending seek commit', () => {
+    vi.useFakeTimers();
+    const onSeek = vi.fn().mockResolvedValue(undefined);
+    const { unmount } = render(
+      <TTSScrubber bookKey='b1' isEink={false} onSeek={onSeek} onGetPlaybackInfo={makeGet(10)} />,
+    );
+    const slider = screen.getByRole('slider') as HTMLInputElement;
+    fireEvent.change(slider, { target: { value: '25' } });
+    fireEvent.keyUp(slider, { key: 'ArrowRight' });
+    unmount();
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(onSeek).not.toHaveBeenCalled();
+  });
 });

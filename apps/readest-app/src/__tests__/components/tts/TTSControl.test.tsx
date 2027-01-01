@@ -58,6 +58,7 @@ vi.mock('@/app/reader/components/tts/TTSMiniPlayer', () => ({
     skipInterval,
     onHighlight,
     onPointerHoverChange,
+    onFocusChange,
   }: {
     onExpand: () => void;
     buffering: boolean;
@@ -65,14 +66,18 @@ vi.mock('@/app/reader/components/tts/TTSMiniPlayer', () => ({
     skipInterval?: number;
     onHighlight?: () => void;
     onPointerHoverChange: (inside: boolean) => void;
+    onFocusChange?: (focused: boolean) => void;
   }) => (
     <div
       data-testid='mini-player'
       data-visible={String(visible)}
       data-skip={skipInterval ?? 'none'}
       aria-busy={buffering}
+      tabIndex={0}
       onClick={onExpand}
       onPointerEnter={() => onPointerHoverChange(true)}
+      onFocus={() => onFocusChange?.(true)}
+      onBlur={() => onFocusChange?.(false)}
     >
       {onHighlight && (
         // Stop the click here: the card's own onClick expands the sheet,
@@ -238,6 +243,30 @@ describe('TTSControl', () => {
       // The pointer enters the card and opens the sheet: the card unmounts
       // under the pointer, so no pointerleave ever reports it gone.
       fireEvent.pointerEnter(screen.getByTestId('mini-player'));
+      fireEvent.click(screen.getByTestId('mini-player'));
+      fireEvent.click(screen.getByTestId('player-sheet'));
+      expect(screen.getByTestId('mini-player').getAttribute('data-visible')).toBe('true');
+      act(() => {
+        vi.advanceTimersByTime(5000);
+      });
+      expect(screen.getByTestId('mini-player').getAttribute('data-visible')).toBe('false');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('holds visibility while focused and drops the focus hold when the sheet replaces the card', () => {
+    vi.useFakeTimers();
+    try {
+      render(<TTSControl bookKey='b1' gridInsets={gridInsets} />);
+      fireEvent.focus(screen.getByTestId('mini-player'));
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(screen.getByTestId('mini-player').getAttribute('data-visible')).toBe('true');
+
+      // Expanding unmounts the card while focused, so no blur fires; closing
+      // the sheet must still allow auto-hide after 5s.
       fireEvent.click(screen.getByTestId('mini-player'));
       fireEvent.click(screen.getByTestId('player-sheet'));
       expect(screen.getByTestId('mini-player').getAttribute('data-visible')).toBe('true');

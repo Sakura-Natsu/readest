@@ -383,7 +383,7 @@ describe('TTSMiniPlayer', () => {
   test('rides above the bottom bar while it is up for this book', () => {
     readerState.hoveredBookKey = 'b1';
     render(<TTSMiniPlayer {...makeProps()} />);
-    const card = screen.getByRole('status');
+    const card = screen.getByRole('region');
     // Desktop footer bar (52px) + 8px gap; the card stays interactive.
     expect(card.style.bottom).toBe('60px');
     expect(card.className).not.toContain('pointer-events-none');
@@ -422,22 +422,22 @@ describe('TTSMiniPlayer', () => {
     panel.getBoundingClientRect = () => ({ top: 800, height: panelHeight }) as DOMRect;
     try {
       const { rerender, unmount } = render(<TTSMiniPlayer {...makeProps()} />);
-      expect(screen.getByRole('status').style.bottom).toBe(initialTab ? '292px' : '92px');
+      expect(screen.getByRole('region').style.bottom).toBe(initialTab ? '292px' : '92px');
       readerState.bottomBarTab = 'progress';
       rerender(<TTSMiniPlayer {...makeProps()} />);
-      expect(screen.getByRole('status').style.bottom).toBe('292px');
+      expect(screen.getByRole('region').style.bottom).toBe('292px');
 
       // Content/font-size changes can resize the open panel without a tab change.
       panelHeight = 240;
       act(() => resizeCallback([], {} as ResizeObserver));
-      expect(screen.getByRole('status').style.bottom).toBe('332px');
+      expect(screen.getByRole('region').style.bottom).toBe('332px');
 
       readerState.bottomBarTab = '';
       rerender(<TTSMiniPlayer {...makeProps()} />);
-      expect(screen.getByRole('status').style.bottom).toBe('92px');
+      expect(screen.getByRole('region').style.bottom).toBe('92px');
       readerState.hoveredBookKey = '';
       rerender(<TTSMiniPlayer {...makeProps()} />);
-      expect(screen.getByRole('status').style.bottom).toBe(
+      expect(screen.getByRole('region').style.bottom).toBe(
         `${DEFAULT_BOOK_LAYOUT.marginBottomPx}px`,
       );
       unmount();
@@ -449,24 +449,26 @@ describe('TTSMiniPlayer', () => {
 
   test('rests above the footer info band once the bar is dismissed', () => {
     render(<TTSMiniPlayer {...makeProps()} />);
-    expect(screen.getByRole('status').style.bottom).toBe(`${DEFAULT_BOOK_LAYOUT.marginBottomPx}px`);
+    expect(screen.getByRole('region').style.bottom).toBe(`${DEFAULT_BOOK_LAYOUT.marginBottomPx}px`);
   });
 
   test('rests at the bottom of a scrolled PDF, which hides the footer info', () => {
     viewSettingsOverride = { scrolled: true };
     getBookData.mockReturnValue({ book: { title: 'Manual' }, isFixedLayout: true });
     render(<TTSMiniPlayer {...makeProps()} />);
-    expect(screen.getByRole('status').style.bottom).toBe('16px');
+    expect(screen.getByRole('region').style.bottom).toBe('16px');
   });
 
   // The full card fades out with the reader chrome (#5310); it stays mounted so
-  // the opacity transition can run, hence the pointer-events lockout.
+  // the opacity transition can run, hence the pointer-events lockout, inert, and aria-hidden.
   test('fades out and stops taking taps once hidden', () => {
     render(<TTSMiniPlayer {...makeProps({ visible: false })} />);
-    const card = screen.getByRole('status');
+    const card = screen.getByRole('region', { hidden: true });
     expect(card.className).toContain('opacity-0');
     expect(card.className).toContain('pointer-events-none');
     expect(card.className).not.toContain('opacity-100');
+    expect(card.getAttribute('aria-hidden')).toBe('true');
+    expect(card.hasAttribute('inert')).toBe(true);
   });
 
   test('without a timeline shows the estimated chapter remaining instead', () => {
@@ -537,7 +539,7 @@ describe('TTSMiniPlayer', () => {
   test('reports a pointer entering and leaving the card', () => {
     const onPointerHoverChange = vi.fn();
     render(<TTSMiniPlayer {...makeProps({ onPointerHoverChange })} />);
-    const card = screen.getByRole('status');
+    const card = screen.getByRole('region');
 
     fireEvent.pointerEnter(card);
     expect(onPointerHoverChange).toHaveBeenLastCalledWith(true);
@@ -551,8 +553,49 @@ describe('TTSMiniPlayer', () => {
     const onPointerHoverChange = vi.fn();
     render(<TTSMiniPlayer {...makeProps({ onPointerHoverChange })} />);
 
-    fireEvent.mouseEnter(screen.getByRole('status'));
+    fireEvent.mouseEnter(screen.getByRole('region'));
     expect(readerState.setHoveredBookKey).toHaveBeenCalledWith('');
     expect(onPointerHoverChange).not.toHaveBeenCalled();
+  });
+
+  test('uses a non-live region landmark instead of role=status', () => {
+    render(<TTSMiniPlayer {...makeProps()} />);
+    expect(screen.queryByRole('status')).toBeNull();
+    const card = screen.getByRole('region');
+    expect(card.getAttribute('aria-label')).toContain('Alice in Wonderland');
+    expect(card.getAttribute('aria-hidden')).toBe('false');
+    expect(card.hasAttribute('inert')).toBe(false);
+  });
+
+  test('tracks keyboard focus inside the card without dropping it on internal focus moves', () => {
+    const onFocusChange = vi.fn();
+    render(<TTSMiniPlayer {...makeProps({ onFocusChange })} />);
+    const expand = screen.getByLabelText('Open Read Aloud player');
+    const pause = screen.getByLabelText('Pause');
+
+    fireEvent.focus(expand);
+    expect(onFocusChange).toHaveBeenLastCalledWith(true);
+
+    // Moving focus to a sibling button inside the card must not report blur.
+    fireEvent.blur(expand, { relatedTarget: pause });
+    expect(onFocusChange).toHaveBeenLastCalledWith(true);
+
+    // Blurring outside the card drops the focus hold.
+    fireEvent.blur(pause, { relatedTarget: document.body });
+    expect(onFocusChange).toHaveBeenLastCalledWith(false);
+  });
+
+  test.each([
+    'full',
+    'minimal',
+  ] as const)('prevents page scroll when Space activates the expand trigger in %s style', (style) => {
+    viewSettingsOverride = { ttsPlayerStyle: style };
+    const props = makeProps();
+    render(<TTSMiniPlayer {...props} />);
+    const trigger = screen.getByLabelText('Open Read Aloud player');
+    const event = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+    const notPrevented = trigger.dispatchEvent(event);
+    expect(notPrevented).toBe(false);
+    expect(props.onExpand).toHaveBeenCalledOnce();
   });
 });

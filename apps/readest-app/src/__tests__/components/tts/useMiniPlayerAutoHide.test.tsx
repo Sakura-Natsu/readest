@@ -347,4 +347,32 @@ describe('useMiniPlayerAutoHide', () => {
     rerender();
     expect(result.current).toBe(true);
   });
+
+  it('holds the full player while keyboard focus is inside, then lingers 5s after blur', () => {
+    let focusInside = false;
+    const { result, rerender } = renderHook(() =>
+      useMiniPlayerAutoHide(BOOK, 'full', true, false, false, focusInside),
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+    focusInside = true;
+    rerender();
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(result.current).toBe(true);
+
+    focusInside = false;
+    rerender();
+    act(() => {
+      vi.advanceTimersByTime(4999);
+    });
+    expect(result.current).toBe(true);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(result.current).toBe(false);
+  });
 });

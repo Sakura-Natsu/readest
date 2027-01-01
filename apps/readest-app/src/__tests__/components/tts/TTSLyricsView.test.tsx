@@ -392,4 +392,45 @@ describe('TTSLyricsView', () => {
     expect(screen.queryByLabelText('Play')).toBeNull();
     expect(scroller().scrollTo).toHaveBeenLastCalledWith(expect.objectContaining({ top: 20 }));
   });
+
+  test('keyboard arrows and page keys enter seek mode, move the centered line, and Enter/Space plays from it', () => {
+    const onPlayFrom = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = renderView({ activeIndex: 0, onPlayFrom });
+    const el = scroller();
+    expect(el.tabIndex).toBe(0);
+
+    fireEvent.keyDown(el, { key: 'ArrowDown' });
+    expect(screen.getByLabelText('Play')).toBeTruthy();
+    expect(el.scrollTo).toHaveBeenLastCalledWith(expect.objectContaining({ top: 60 }));
+
+    fireEvent.keyDown(el, { key: 'PageDown' });
+    expect(el.scrollTo).toHaveBeenLastCalledWith(expect.objectContaining({ top: 140 }));
+
+    fireEvent.keyDown(el, { key: 'ArrowUp' });
+    expect(el.scrollTo).toHaveBeenLastCalledWith(expect.objectContaining({ top: 100 }));
+
+    fireEvent.keyDown(el, { key: 'Enter' });
+    expect(onPlayFrom).toHaveBeenCalledWith(2);
+
+    // Resolve the pending commit, then verify Space also commits seek mode.
+    rerender(<TTSLyricsView {...defaults} activeIndex={2} onPlayFrom={onPlayFrom} />);
+    fireEvent.keyDown(el, { key: 'PageUp' });
+    expect(el.scrollTo).toHaveBeenLastCalledWith(expect.objectContaining({ top: 20 }));
+    fireEvent.keyDown(el, { key: ' ' });
+    expect(onPlayFrom).toHaveBeenLastCalledWith(0);
+  });
+
+  test('keyboard seeking ignores key events originating from speaker pickers', () => {
+    const character: TTSCharacter = { id: 'tom', name: 'Tom', aliases: [], voices: {} };
+    const speakers: Speech[][] = [
+      [{ speaker: character, paragraph: 'p', quotes: [0] }],
+      [],
+      [],
+      [],
+    ];
+    renderView({ speakers, characters: [character] });
+    const select = screen.getByLabelText('Change Speaker');
+    fireEvent.keyDown(select, { key: 'ArrowDown' });
+    expect(screen.queryByLabelText('Play')).toBeNull();
+  });
 });

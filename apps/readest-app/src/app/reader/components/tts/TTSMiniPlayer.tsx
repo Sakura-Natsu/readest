@@ -118,6 +118,7 @@ type TTSMiniPlayerProps = {
   onHighlight?: () => void;
   onGetPlaybackInfo: () => TTSPlaybackInfo | null;
   onPointerHoverChange?: (inside: boolean) => void;
+  onFocusChange?: (focused: boolean) => void;
 };
 
 // Mini-player shown while a TTS session is active: passive progress line with
@@ -152,6 +153,7 @@ const TTSMiniPlayer = ({
   onHighlight,
   onGetPlaybackInfo,
   onPointerHoverChange,
+  onFocusChange,
 }: TTSMiniPlayerProps) => {
   const _ = useTranslation();
   const { appService } = useEnv();
@@ -271,8 +273,10 @@ const TTSMiniPlayer = ({
 
   return (
     <div
-      role='status'
+      role='region'
       aria-label={`${_('Reading aloud')}: ${book?.title ?? ''}`}
+      aria-hidden={!visible}
+      inert={!visible}
       className={clsx(
         // The Paragraph Mode overlay covers the window, sidebar included, and
         // centers its paragraph and bar there (#4474); center the card on the
@@ -310,6 +314,12 @@ const TTSMiniPlayer = ({
       // pointer leaves when the finger lifts.
       onPointerEnter={() => !appService?.isMobile && onPointerHoverChange?.(true)}
       onPointerLeave={() => !appService?.isMobile && onPointerHoverChange?.(false)}
+      onFocus={() => onFocusChange?.(true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          onFocusChange?.(false);
+        }
+      }}
       onTouchStart={() => !appService?.isMobile && setHoveredBookKey('')}
     >
       <div className='not-eink:bg-base-300 eink-bordered relative overflow-hidden rounded-2xl shadow-lg'>
@@ -340,7 +350,10 @@ const TTSMiniPlayer = ({
               tabIndex={0}
               onClick={onExpand}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') onExpand();
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onExpand();
+                }
               }}
               aria-label={_('Open Read Aloud player')}
               className='flex min-w-0 flex-1 cursor-pointer items-center gap-2'
@@ -553,7 +566,10 @@ const TTSMiniPlayer = ({
               tabIndex={0}
               onClick={onExpand}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') onExpand();
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onExpand();
+                }
               }}
               aria-label={_('Open Read Aloud player')}
               className='flex min-w-14 shrink cursor-pointer flex-col items-center justify-center gap-0.5'
