@@ -289,7 +289,12 @@ describe('handleGoogleNotification — subscriptions', () => {
 });
 
 describe('handleGoogleNotification — voided purchases', () => {
-  it('revokes a refunded subscription', async () => {
+  it('re-verifies and revokes a confirmed voided subscription', async () => {
+    googleMocks.verifyPurchase.mockResolvedValue({
+      ...activeVerification(),
+      status: 'expired',
+      expiresDate: new Date(Date.now() - 1000),
+    });
     const sb = createSupabaseMock({ googleSubRow: subRow });
     h.supabase = sb;
 
@@ -301,12 +306,71 @@ describe('handleGoogleNotification — voided purchases', () => {
       }),
     );
 
+    expect(googleMocks.verifyPurchase).toHaveBeenCalledWith({
+      orderId: 'order-1',
+      purchaseToken: TOKEN,
+      productId: PLUS_PRODUCT,
+      packageName: PACKAGE,
+    });
     expect(res).toMatchObject({ handled: true, status: 'revoked' });
     expect(sb.captures.planUpdates.at(-1)).toEqual({ plan: 'free', status: 'revoked' });
   });
 
-  it('refunds a voided one-time purchase and recomputes storage', async () => {
-    const sb = createSupabaseMock({ paymentRow: { user_id: 'user-1' }, completedPayments: [] });
+  it('does not revoke a subscription when Play API still reports it active', async () => {
+    googleMocks.verifyPurchase.mockResolvedValue(activeVerification());
+    const sb = createSupabaseMock({ googleSubRow: subRow });
+    h.supabase = sb;
+
+    const res = await handleGoogleNotification(
+      encode({
+        version: '1.0',
+        packageName: PACKAGE,
+        voidedPurchaseNotification: { purchaseToken: TOKEN, orderId: 'order-1', productType: 1 },
+      }),
+    );
+
+    expect(googleMocks.verifyPurchase).toHaveBeenCalledTimes(1);
+    expect(res).toMatchObject({
+      handled: false,
+      reason: 'purchase_still_active',
+      status: 'active',
+    });
+    expect(sb.captures.googleSubUpserts).toHaveLength(0);
+    expect(sb.captures.planUpdates).toHaveLength(0);
+  });
+
+  it('throws so Pub/Sub retries when Play API fails during voided subscription verification', async () => {
+    googleMocks.verifyPurchase.mockResolvedValue({ success: false, error: 'api unavailable' });
+    const sb = createSupabaseMock({ googleSubRow: subRow });
+    h.supabase = sb;
+
+    await expect(
+      handleGoogleNotification(
+        encode({
+          version: '1.0',
+          packageName: PACKAGE,
+          voidedPurchaseNotification: { purchaseToken: TOKEN, orderId: 'order-1', productType: 1 },
+        }),
+      ),
+    ).rejects.toThrow(/re-verification failed/);
+    expect(sb.captures.googleSubUpserts).toHaveLength(0);
+    expect(sb.captures.planUpdates).toHaveLength(0);
+  });
+
+  it('re-verifies and refunds a confirmed voided one-time purchase and recomputes storage', async () => {
+    googleMocks.verifyPurchase.mockResolvedValue({
+      success: true,
+      status: 'cancelled',
+      purchaseType: 'product',
+    });
+    const sb = createSupabaseMock({
+      paymentRow: {
+        user_id: 'user-1',
+        product_id: 'com.bilingify.readest.purchase.storage.1gb',
+        google_order_id: 'order-1',
+      },
+      completedPayments: [],
+    });
     h.supabase = sb;
 
     const res = await handleGoogleNotification(
@@ -317,9 +381,74 @@ describe('handleGoogleNotification — voided purchases', () => {
       }),
     );
 
-    expect(res).toMatchObject({ handled: true });
+    expect(googleMocks.verifyPurchase).toHaveBeenCalledWith({
+      orderId: 'order-1',
+      purchaseToken: TOKEN,
+      productId: 'com.bilingify.readest.purchase.storage.1gb',
+      packageName: PACKAGE,
+    });
+    expect(res).toMatchObject({ handled: true, status: 'revoked' });
     expect(sb.captures.paymentUpdates.at(-1)).toMatchObject({ status: 'refunded' });
     expect(sb.captures.planUpdates.at(-1)).toMatchObject({ storage_purchased_bytes: 0 });
+  });
+
+  it('does not refund a one-time purchase when Play API still reports it active', async () => {
+    googleMocks.verifyPurchase.mockResolvedValue({
+      success: true,
+      status: 'active',
+      purchaseType: 'product',
+    });
+    const sb = createSupabaseMock({
+      paymentRow: {
+        user_id: 'user-1',
+        product_id: 'com.bilingify.readest.purchase.storage.1gb',
+        google_order_id: 'order-1',
+      },
+      completedPayments: [],
+    });
+    h.supabase = sb;
+
+    const res = await handleGoogleNotification(
+      encode({
+        version: '1.0',
+        packageName: PACKAGE,
+        voidedPurchaseNotification: { purchaseToken: TOKEN, orderId: 'order-1', productType: 2 },
+      }),
+    );
+
+    expect(googleMocks.verifyPurchase).toHaveBeenCalledTimes(1);
+    expect(res).toMatchObject({
+      handled: false,
+      reason: 'purchase_still_active',
+      status: 'active',
+    });
+    expect(sb.captures.paymentUpdates).toHaveLength(0);
+    expect(sb.captures.planUpdates).toHaveLength(0);
+  });
+
+  it('throws so Pub/Sub retries when Play API fails during voided payment verification', async () => {
+    googleMocks.verifyPurchase.mockResolvedValue({ success: false, error: 'api unavailable' });
+    const sb = createSupabaseMock({
+      paymentRow: {
+        user_id: 'user-1',
+        product_id: 'com.bilingify.readest.purchase.storage.1gb',
+        google_order_id: 'order-1',
+      },
+      completedPayments: [],
+    });
+    h.supabase = sb;
+
+    await expect(
+      handleGoogleNotification(
+        encode({
+          version: '1.0',
+          packageName: PACKAGE,
+          voidedPurchaseNotification: { purchaseToken: TOKEN, orderId: 'order-1', productType: 2 },
+        }),
+      ),
+    ).rejects.toThrow(/re-verification failed/);
+    expect(sb.captures.paymentUpdates).toHaveLength(0);
+    expect(sb.captures.planUpdates).toHaveLength(0);
   });
 });
 

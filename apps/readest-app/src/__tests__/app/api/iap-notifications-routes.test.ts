@@ -76,10 +76,52 @@ describe('POST /api/apple/notifications', () => {
 });
 
 describe('POST /api/google/notifications', () => {
+  it('returns 503 and does not process when GOOGLE_RTDN_VERIFICATION_TOKEN is unset', async () => {
+    const res = await googlePOST(
+      jsonReq('https://web.readest.com/api/google/notifications', {
+        message: { data: 'abc' },
+      }),
+    );
+    expect(res.status).toBe(503);
+    expect(hooks.handleGoogleNotification).not.toHaveBeenCalled();
+    expect(telemetry.recordIapWebhook).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: 'google',
+        outcome: 'rejected',
+        reason: 'missing_verification_token',
+      }),
+    );
+  });
+
+  it('returns 503 when GOOGLE_RTDN_VERIFICATION_TOKEN is empty', async () => {
+    process.env['GOOGLE_RTDN_VERIFICATION_TOKEN'] = '';
+    const res = await googlePOST(
+      jsonReq('https://web.readest.com/api/google/notifications?token=', {
+        message: { data: 'abc' },
+      }),
+    );
+    expect(res.status).toBe(503);
+    expect(hooks.handleGoogleNotification).not.toHaveBeenCalled();
+  });
+
   it('rejects a request with an invalid verification token', async () => {
     process.env['GOOGLE_RTDN_VERIFICATION_TOKEN'] = 'secret';
     const res = await googlePOST(
       jsonReq('https://web.readest.com/api/google/notifications?token=wrong', {
+        message: { data: 'abc' },
+      }),
+    );
+    expect(res.status).toBe(401);
+    expect(hooks.handleGoogleNotification).not.toHaveBeenCalled();
+    expect(telemetry.recordIapWebhook).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'google', outcome: 'rejected', reason: 'invalid_token' }),
+    );
+  });
+
+  it('rejects a request with a missing verification token', async () => {
+    process.env['GOOGLE_RTDN_VERIFICATION_TOKEN'] = 'secret';
+    const res = await googlePOST(
+      jsonReq('https://web.readest.com/api/google/notifications', {
         message: { data: 'abc' },
       }),
     );
@@ -102,8 +144,9 @@ describe('POST /api/google/notifications', () => {
   });
 
   it('acknowledges an empty Pub/Sub message without processing', async () => {
+    process.env['GOOGLE_RTDN_VERIFICATION_TOKEN'] = 'secret';
     const res = await googlePOST(
-      jsonReq('https://web.readest.com/api/google/notifications', { message: {} }),
+      jsonReq('https://web.readest.com/api/google/notifications?token=secret', { message: {} }),
     );
     expect(res.status).toBe(200);
     expect(hooks.handleGoogleNotification).not.toHaveBeenCalled();
