@@ -3,6 +3,13 @@ import { getReadestVoiceAPIBaseUrl } from '@/services/environment';
 import { getAccessToken, getSubscriptionPlan, isVoiceTierInPlan } from '@/utils/access';
 import { fetchWithAuth } from '@/utils/fetch';
 import { readNDJSON } from '@/utils/ndjson';
+import {
+  createAbortError,
+  createTransportGuard,
+  type TransportGuard,
+  TTSTransportTimeoutError,
+  withTransportGuard,
+} from '../transportGuard';
 import { estimateSentenceSeconds } from '../ttsDuration';
 import type { TTSVoice } from '../types';
 import {
@@ -53,6 +60,14 @@ const DOWNLOAD_WINDOW_CHARS = 512;
 // GPU endpoint runs at most two) without one download taking every worker.
 const DOWNLOAD_JOBS = 2;
 const BUSY_RETRY_MS = 5000;
+// Stream inactivity budget for /tts/readest/stream and job NDJSON bodies.
+// Reset on response headers and on every received NDJSON line.
+export const READEST_STREAM_INACTIVITY_TIMEOUT_MS = 45_000;
+// Request budget for submitting a durable download job (/tts/readest/jobs).
+export const READEST_JOB_SUBMIT_TIMEOUT_MS = 30_000;
+// Per-poll budget for GET /tts/readest/jobs/{jobId} long-polls (server waits
+// up to 25s before returning HTTP 202). Reset on every 202 response.
+export const READEST_JOB_POLL_TIMEOUT_MS = 45_000;
 // After a quota refusal, ask the server again no sooner than this: a retry,
 // an upgrade or a new day may have made room.
 const QUOTA_RECHECK_MS = 60_000;
@@ -523,6 +538,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
     lane.inflight.push(window);
     const byId = new Map(entries.map((entry, i) => [`s${i}`, entry]));
     let busy = false;
+    let streamGuard: TransportGuard | null = null;
     try {
       // fetchWithAuth throws on non-OK responses with the route's flat error
       // code as the message (DAILY_QUOTA_EXCEEDED, BUSY, ...).
@@ -532,19 +548,36 @@ export class ReadestVoiceProvider implements SpeechProvider {
         lang: entries[0]!.req.lang,
         segments: [...byId].map(([id, e]) => ({ id, text: e.req.text, voice: e.req.voice })),
       });
-      const body = job
-        ? await this.#collectJob(request, controller.signal)
-        : (
-            await fetchWithAuth(`${getReadestVoiceAPIBaseUrl()}/tts/readest/stream`, {
+      let body: ReadableStream<Uint8Array> | null;
+      if (job) {
+        body = await this.#collectJob(request, controller.signal);
+        streamGuard = createTransportGuard({
+          signal: controller.signal,
+          timeoutMs: READEST_STREAM_INACTIVITY_TIMEOUT_MS,
+          timeoutMessage: 'Readest Voice stream timed out.',
+        });
+      } else {
+        streamGuard = createTransportGuard({
+          signal: controller.signal,
+          timeoutMs: READEST_STREAM_INACTIVITY_TIMEOUT_MS,
+          timeoutMessage: 'Readest Voice stream timed out.',
+        });
+        body = (
+          await streamGuard.race(
+            fetchWithAuth(`${getReadestVoiceAPIBaseUrl()}/tts/readest/stream`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: request,
-              signal: controller.signal,
-            })
-          ).body;
+              signal: streamGuard.signal,
+            }),
+          )
+        ).body;
+        streamGuard.touch();
+      }
       if (!body) throw new Error('UPSTREAM_FAILED');
       let endError: string | undefined;
-      for await (const raw of readNDJSON(body)) {
+      for await (const raw of readNDJSON(body, streamGuard.signal)) {
+        streamGuard.touch();
         const line = raw as WindowLine;
         if (line.done) {
           endError = typeof line.error === 'string' ? line.error : undefined;
@@ -570,13 +603,20 @@ export class ReadestVoiceProvider implements SpeechProvider {
           break;
         }
       }
+      if (streamGuard.timedOut) {
+        throw new TTSTransportTimeoutError('Readest Voice stream timed out.');
+      }
+      if (controller.signal.aborted && entries.some((e) => !e.settled)) {
+        throw createAbortError();
+      }
       // Sentences the window never answered are worth retrying. Answered ones
       // stay for the caller that has not consumed them yet (#onAbort drops
       // them if nobody does).
       for (const entry of entries) {
         if (!entry.settled) this.#fail(entry, new Error(endError ?? 'UPSTREAM_FAILED'));
       }
-    } catch (error) {
+    } catch (rawError) {
+      const error = streamGuard ? streamGuard.normalizeError(rawError) : rawError;
       const unanswered = entries.filter((e) => !e.settled);
       if (controller.signal.aborted) {
         // Preempted or withdrawn: put back whatever is still wanted.
@@ -601,6 +641,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
         }
       }
     } finally {
+      streamGuard?.dispose();
       lane.inflight = lane.inflight.filter((w) => w !== window);
       if (busy) {
         lane.retryTimer = setTimeout(() => {
@@ -618,13 +659,22 @@ export class ReadestVoiceProvider implements SpeechProvider {
   // any more cancels the job, so its worker stops too.
   async #collectJob(request: string, signal: AbortSignal) {
     const jobs = `${getReadestVoiceAPIBaseUrl()}/tts/readest/jobs`;
-    const submitted = await fetchWithAuth(jobs, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: request,
-      signal,
-    });
-    const { jobId } = (await submitted.json()) as { jobId: string };
+    const { jobId } = await withTransportGuard(
+      {
+        signal,
+        timeoutMs: READEST_JOB_SUBMIT_TIMEOUT_MS,
+        timeoutMessage: 'Readest Voice job submission timed out.',
+      },
+      async (guard) => {
+        const submitted = await fetchWithAuth(jobs, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: request,
+          signal: guard.signal,
+        });
+        return (await submitted.json()) as { jobId: string };
+      },
+    );
     if (!this.#jobsAvailable) {
       this.#jobsAvailable = true;
       this.#pumpAll();
@@ -633,13 +683,25 @@ export class ReadestVoiceProvider implements SpeechProvider {
       fetchWithAuth(`${jobs}/${jobId}`, { method: 'DELETE' }).catch(() => {});
     };
     signal.addEventListener('abort', cancel, { once: true });
+    const pollGuard = createTransportGuard({
+      signal,
+      timeoutMs: READEST_JOB_POLL_TIMEOUT_MS,
+      timeoutMessage: 'Readest Voice job poll timed out.',
+    });
     try {
       for (;;) {
-        // Long-polls; 202 while the job runs.
-        const res = await fetchWithAuth(`${jobs}/${jobId}`, { method: 'GET', signal });
+        // Long-polls; 202 while the job runs. Reset the inactivity timer on
+        // each 202 poll response so healthy long-running jobs keep going.
+        const res = await pollGuard.race(
+          fetchWithAuth(`${jobs}/${jobId}`, { method: 'GET', signal: pollGuard.signal }),
+        );
         if (res.status !== 202) return res.body;
+        pollGuard.touch();
       }
+    } catch (err) {
+      throw pollGuard.normalizeError(err);
     } finally {
+      pollGuard.dispose();
       signal.removeEventListener('abort', cancel);
     }
   }

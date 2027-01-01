@@ -174,4 +174,67 @@ describe('EdgeSpeechTTS Tauri WebSocket transport (#5230)', () => {
     // turn.end with zero audio bytes stays the permanent no-audio error.
     await expect(promise).rejects.toThrow('No audio data received.');
   });
+
+  test('times out a stalled TauriWebSocket.connect() handshake and disconnects late socket', async () => {
+    vi.useFakeTimers();
+    let resolveConnect!: (socket: FakeTauriWs) => void;
+    connectMock.mockImplementationOnce(
+      () =>
+        new Promise<FakeTauriWs>((resolve) => {
+          resolveConnect = resolve;
+        }),
+    );
+
+    const tts = new EdgeSpeechTTS('wss');
+    const promise = tts.createAudioData(makePayload('stalled tauri connect'));
+    promise.catch(() => {});
+
+    await vi.waitFor(() => expect(connectMock).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(30_000);
+    await expect(promise).rejects.toThrow(/timed out/i);
+
+    // A socket that resolves after the connect timer fired must be disconnected.
+    const lateSocket = new FakeTauriWs();
+    resolveConnect(lateSocket);
+    await flushTasks();
+    expect(lateSocket.disconnected).toBe(true);
+  });
+
+  test('caller AbortSignal aborts during connect (disconnecting late socket) and mid-stream', async () => {
+    // 1) Abort during connect
+    let resolveConnect!: (socket: FakeTauriWs) => void;
+    connectMock.mockImplementationOnce(
+      () =>
+        new Promise<FakeTauriWs>((resolve) => {
+          resolveConnect = resolve;
+        }),
+    );
+    const tts = new EdgeSpeechTTS('wss');
+    const connectController = new AbortController();
+    const connectPromise = tts.createAudioData(
+      makePayload('abort during tauri connect'),
+      connectController.signal,
+    );
+    connectPromise.catch(() => {});
+    await vi.waitFor(() => expect(connectMock).toHaveBeenCalledTimes(1));
+    connectController.abort();
+    await expect(connectPromise).rejects.toMatchObject({ name: 'AbortError' });
+
+    const lateSocket = new FakeTauriWs();
+    resolveConnect(lateSocket);
+    await flushTasks();
+    expect(lateSocket.disconnected).toBe(true);
+
+    // 2) Abort mid-stream
+    const streamController = new AbortController();
+    const streamPromise = tts.createAudioData(
+      makePayload('abort mid tauri stream'),
+      streamController.signal,
+    );
+    streamPromise.catch(() => {});
+    await vi.waitFor(() => expect(ws.sent).toHaveLength(2));
+    streamController.abort();
+    await expect(streamPromise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(ws.disconnected).toBe(true);
+  });
 });

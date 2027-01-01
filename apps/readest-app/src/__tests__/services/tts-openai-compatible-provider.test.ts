@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { fetchMock } = vi.hoisted(() => ({ fetchMock: vi.fn() }));
 vi.mock('@/services/ai/utils/httpFetch', () => ({ getAIFetch: () => fetchMock }));
@@ -8,11 +8,13 @@ import {
   customVoiceId,
   OpenAICompatibleSpeechProvider,
   OPENAI_TTS_VOICES,
+  SYNTHESIS_TIMEOUT_MS,
 } from '@/services/tts/providers/openaiCompatible';
 import {
   SpeechSynthesisFatalError,
   SpeechSynthesisPermanentError,
 } from '@/services/tts/providers/types';
+import { TTSTransportTimeoutError } from '@/services/tts/transportGuard';
 import type { CustomTTSService } from '@/types/customTTS';
 
 const service = (overrides: Partial<CustomTTSService> = {}): CustomTTSService => ({
@@ -337,5 +339,80 @@ describe('OpenAICompatibleSpeechProvider', () => {
     expect(scope()).toBe(instructions);
     services = [service({ model: 'tts-1', instructions: 'Whisper.', responseFormat: 'none' })];
     expect(scope()).not.toBe(instructions);
+  });
+
+  describe('synthesis timeouts', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('rejects a hung response header with a transient timeout error and aborts fetch', async () => {
+      vi.useFakeTimers();
+      let requestSignal: AbortSignal | undefined;
+      fetchMock.mockImplementation((_url, init) => {
+        requestSignal = init.signal;
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () =>
+            reject(new DOMException('Aborted', 'AbortError')),
+          );
+        });
+      });
+
+      const pending = provider.synthesize(req('s1:nova'), new AbortController().signal);
+      pending.catch(() => {});
+
+      await vi.advanceTimersByTimeAsync(SYNTHESIS_TIMEOUT_MS);
+      const err = await pending.catch((e) => e);
+      expect(err).toBeInstanceOf(TTSTransportTimeoutError);
+      expect(err).not.toBeInstanceOf(SpeechSynthesisPermanentError);
+      expect(err).not.toBeInstanceOf(SpeechSynthesisFatalError);
+      expect(requestSignal!.aborted).toBe(true);
+    });
+
+    it.each([
+      {
+        label: 'standard OpenAI',
+        overrides: {},
+        voice: 's1:nova',
+      },
+      {
+        label: 'Fish Audio',
+        overrides: { baseUrl: 'https://api.fish.audio/v1', model: 's2-pro' },
+        voice: 's1:ref-1',
+      },
+      {
+        label: 'ElevenLabs',
+        overrides: { baseUrl: 'https://api.elevenlabs.io/v1', model: 'eleven_flash_v2_5' },
+        voice: 's1:voice-1',
+      },
+      {
+        label: 'MiMo',
+        overrides: { baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2-tts' },
+        voice: 's1:Mia',
+      },
+      {
+        label: 'Vercel AI Gateway',
+        overrides: { baseUrl: 'https://ai-gateway.vercel.sh/v1', model: 'openai/tts-1' },
+        voice: 's1:alloy',
+      },
+    ])('times out a stalled response body on $label route', async ({ overrides, voice }) => {
+      vi.useFakeTimers();
+      services = [service(overrides)];
+      const stalledResponse = {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        arrayBuffer: () => new Promise<ArrayBuffer>(() => {}),
+        text: () => new Promise<string>(() => {}),
+        json: () => new Promise<unknown>(() => {}),
+      } as unknown as Response;
+      fetchMock.mockResolvedValue(stalledResponse);
+
+      const pending = provider.synthesize(req(voice), new AbortController().signal);
+      pending.catch(() => {});
+
+      await vi.advanceTimersByTimeAsync(SYNTHESIS_TIMEOUT_MS);
+      await expect(pending).rejects.toBeInstanceOf(TTSTransportTimeoutError);
+    });
   });
 });

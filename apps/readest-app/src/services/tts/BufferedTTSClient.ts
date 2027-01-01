@@ -30,6 +30,7 @@ import {
   SpeechSynthesisRequest,
   SpeechSynthesisResult,
 } from './providers/types';
+import { createTransportGuard, isAbortError } from './transportGuard';
 import { TTSAudioBuffer, WebAudioPlayer, WebAudioPlayerEvent } from './WebAudioPlayer';
 
 // The generic buffered TTS client: one SpeechProvider synthesizes compressed
@@ -53,6 +54,11 @@ const TICKS_PER_SECOND = 10_000_000;
 // whose heading is uncached still plays: the heading skips, the cached body
 // resets the count. A wholly-uncached run stops instead of racing to the end.
 const MAX_CONSECUTIVE_SKIPS = 3;
+
+// Defense-in-depth per-attempt synthesis timeout. Strictly larger than every
+// provider's own request/inactivity timeout so providers recover normally
+// first, while a misbehaving or future provider can never hang playback forever.
+export const SYNTHESIS_ATTEMPT_TIMEOUT_MS = 120_000;
 
 // Windowed providers (SpeechProvider.prefetch) are told about upcoming marks so
 // they can synthesize several per request, minutes ahead: a GPU worker is
@@ -180,24 +186,34 @@ export class BufferedTTSClient implements TTSClient {
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (signal.aborted) return undefined;
+      const attemptGuard = createTransportGuard({
+        signal,
+        timeoutMs: SYNTHESIS_ATTEMPT_TIMEOUT_MS,
+        timeoutMessage: `TTS synthesis attempt ${attempt}/${maxAttempts} timed out.`,
+      });
       try {
         // Rate is deliberately absent from the request: the provider
         // synthesizes at rate 1.0 and playout applies the playback rate.
-        const { audio, boundaries } = await this.provider.synthesize(
-          { lang, text, voice: voiceId, pitch: this.#pitch },
-          signal,
+        const { audio, boundaries } = await attemptGuard.race(
+          this.provider.synthesize(
+            { lang, text, voice: voiceId, pitch: this.#pitch },
+            attemptGuard.signal,
+          ),
         );
         return { data: audio, boundaries };
       } catch (err) {
-        if (err instanceof SpeechSynthesisPermanentError) throw err;
-        if (err instanceof SpeechSynthesisFatalError) throw err;
+        const normalized = attemptGuard.normalizeError(err);
+        if (normalized instanceof SpeechSynthesisPermanentError) throw normalized;
+        if (normalized instanceof SpeechSynthesisFatalError) throw normalized;
         // Stopped on purpose (stop, seek, voice change): not a failure.
-        if (signal.aborted) return undefined;
-        lastError = err;
-        console.warn(`TTS synthesis attempt ${attempt}/${maxAttempts} failed`, err);
+        if (signal.aborted || isAbortError(normalized)) return undefined;
+        lastError = normalized;
+        console.warn(`TTS synthesis attempt ${attempt}/${maxAttempts} failed`, normalized);
         if (attempt < maxAttempts && !signal.aborted) {
           const delayMs =
-            err instanceof SpeechSynthesisRateLimitError ? err.retryAfterMs : 200 * attempt;
+            normalized instanceof SpeechSynthesisRateLimitError
+              ? normalized.retryAfterMs
+              : 200 * attempt;
           await new Promise<void>((resolve) => {
             const onAbort = () => {
               clearTimeout(timer);
@@ -210,6 +226,8 @@ export class BufferedTTSClient implements TTSClient {
             signal.addEventListener('abort', onAbort, { once: true });
           });
         }
+      } finally {
+        attemptGuard.dispose();
       }
     }
     throw lastError;

@@ -19,12 +19,17 @@ vi.mock('@/utils/access', async (orig) => ({
   getSubscriptionPlan: m.getSubscriptionPlan,
 }));
 
-import { ReadestVoiceProvider } from '@/services/tts/providers/readest';
+import {
+  READEST_JOB_POLL_TIMEOUT_MS,
+  READEST_STREAM_INACTIVITY_TIMEOUT_MS,
+  ReadestVoiceProvider,
+} from '@/services/tts/providers/readest';
 import {
   SpeechSynthesisFatalError,
   SpeechSynthesisPermanentError,
   type SpeechSynthesisRequest,
 } from '@/services/tts/providers/types';
+import { TTSTransportTimeoutError } from '@/services/tts/transportGuard';
 
 const VOICES = [{ id: 'kokoro:af_heart', name: 'Heart', lang: 'en-US', tier: 'plus' }];
 const B = [{ offset: 0, duration: 5_000_000, text: 'Hello' }];
@@ -821,5 +826,77 @@ describe('download jobs', () => {
     expect(windows).toHaveLength(2);
     const asked = m.fetchWithAuth.mock.calls.filter(([url]) => String(url).includes('/jobs'));
     expect(asked).toHaveLength(1);
+  });
+});
+
+describe('ReadestVoiceProvider network timeouts and cancellation', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('times out a stalled /tts/readest/stream NDJSON stream and fails unanswered sentences', async () => {
+    vi.useFakeTimers();
+    const pending = provider.synthesize(req('Stalled stream.'), new AbortController().signal);
+    pending.catch(() => {});
+
+    await vi.waitFor(() => expect(windows).toHaveLength(1));
+    await vi.advanceTimersByTimeAsync(READEST_STREAM_INACTIVITY_TIMEOUT_MS);
+
+    await expect(pending).rejects.toBeInstanceOf(TTSTransportTimeoutError);
+    expect(windows[0]!.signal.aborted).toBe(true);
+  });
+
+  it('resets the stream inactivity timer when each NDJSON line arrives', async () => {
+    vi.useFakeTimers();
+    const signal = new AbortController().signal;
+    // Warm up the first size-1 listen window so the next window batches 2 sentences.
+    const warmup = provider.synthesize(req('Warmup.'), signal);
+    await vi.waitFor(() => expect(windows).toHaveLength(1));
+    windows[0]!.completeAll();
+    await warmup;
+
+    provider.prefetch([req('Line 0.'), req('Line 1.')], 'listen', signal);
+    const p0 = provider.synthesize(req('Line 0.'), signal);
+    const p1 = provider.synthesize(req('Line 1.'), signal);
+    p0.catch(() => {});
+    p1.catch(() => {});
+
+    await vi.waitFor(() => expect(windows).toHaveLength(2));
+    const win = windows[1]!;
+    expect(win.body.segments).toHaveLength(2);
+
+    // Wait almost the full inactivity budget, then deliver the first line.
+    await vi.advanceTimersByTimeAsync(READEST_STREAM_INACTIVITY_TIMEOUT_MS - 1_000);
+    win.send({ id: 's0', audio: AUDIO_B64, boundaries: B });
+    await expect(p0).resolves.toBeDefined();
+
+    // Advance another near-budget interval: should still be alive because s0 reset the timer.
+    await vi.advanceTimersByTimeAsync(READEST_STREAM_INACTIVITY_TIMEOUT_MS - 1_000);
+    expect(win.signal.aborted).toBe(false);
+
+    win.send({ id: 's1', audio: AUDIO_B64, boundaries: B });
+    await expect(p1).resolves.toBeDefined();
+  });
+
+  it('times out a stalled /tts/readest/jobs/{jobId} poll and resets timer on HTTP 202', async () => {
+    vi.useFakeTimers();
+    jobs = [];
+    const downloadController = new AbortController();
+    provider.prefetch([req('DL0.')], 'download', downloadController.signal);
+    const dlResult = provider.synthesize(req('DL0.'), downloadController.signal);
+    dlResult.catch(() => {});
+
+    await vi.waitFor(() => expect(jobs!.length).toBe(1));
+    const job = jobs![0]!;
+    await vi.waitFor(() => expect(job.polls).toBe(1));
+
+    // Advance almost the full poll timeout, then reply 202 to reset the timer.
+    await vi.advanceTimersByTimeAsync(READEST_JOB_POLL_TIMEOUT_MS - 1_000);
+    job.running();
+    await vi.waitFor(() => expect(job.polls).toBe(2));
+
+    // Now let the second poll stall past READEST_JOB_POLL_TIMEOUT_MS.
+    await vi.advanceTimersByTimeAsync(READEST_JOB_POLL_TIMEOUT_MS);
+    await expect(dlResult).rejects.toBeInstanceOf(TTSTransportTimeoutError);
   });
 });

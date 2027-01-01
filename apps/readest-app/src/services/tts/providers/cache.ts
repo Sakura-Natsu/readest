@@ -281,12 +281,19 @@ export class CachingProvider implements SpeechProvider {
     const promise = this.#getOrSynthesize(key, req, signal, options);
     this.#inflight.set(key, promise);
     this.#inflightReqs.set(key, req);
+    const clearIfCurrent = () => {
+      if (this.#inflight.get(key) === promise) {
+        this.#inflight.delete(key);
+        this.#inflightReqs.delete(key);
+      }
+    };
+    signal.addEventListener('abort', clearIfCurrent, { once: true });
     try {
       return await promise;
     } finally {
+      signal.removeEventListener('abort', clearIfCurrent);
       // Always cleared — a failed slot must not poison the retry path.
-      this.#inflight.delete(key);
-      this.#inflightReqs.delete(key);
+      clearIfCurrent();
     }
   }
 
