@@ -2,6 +2,7 @@
 import { describe, test, it, expect } from 'vitest';
 import {
   alignBoundariesToSpeech,
+  buildNormalizedTextMap,
   computeWordOffsets,
   findBoundaryIndexAtTime,
   getTextSubRange,
@@ -240,5 +241,147 @@ describe('gloss-aware word highlighting', () => {
     );
     const sub = getTextSubRange(base, 10, 13)!;
     expect(sub.toString()).toBe('fox');
+  });
+});
+
+describe('normalized DOM offset mapping', () => {
+  test('maps soft-hyphenated words to exact raw DOM offsets', () => {
+    const base = makeBaseRangeFrom(
+      '<p>The hy\u00ADphen\u00ADation of won\u00ADder\u00ADful words</p>',
+    );
+    const raw = rangeTextExcludingInert(base);
+    const offsets = computeWordOffsets(raw, ['The', 'hyphenation', 'of', 'wonderful', 'words']);
+    expect(offsets.map((o) => o && getTextSubRange(base, o.start, o.end)?.toString())).toEqual([
+      'The',
+      'hy\u00ADphen\u00ADation',
+      'of',
+      'won\u00ADder\u00ADful',
+      'words',
+    ]);
+  });
+
+  test('maps PDF line-wrapped hyphenated words with lowercase continuations to full raw DOM spans', () => {
+    const base = makeBaseRangeFrom(
+      '<div class="textLayer">' +
+        '<span>the ideality of a language is explanator<foliate-line-hyphen>-</foliate-line-hyphen></span>' +
+        '<br>' +
+        '<span>ily primary; an expression is natural.</span>' +
+        '</div>',
+    );
+    const raw = rangeTextExcludingInert(base);
+    expect(raw).toBe(
+      'the ideality of a language is explanator-ily primary; an expression is natural.',
+    );
+    const offsets = computeWordOffsets(raw, [
+      'language',
+      'is',
+      'explanatorily',
+      'primary',
+      'natural',
+    ]);
+    expect(offsets.map((o) => o && getTextSubRange(base, o.start, o.end)?.toString())).toEqual([
+      'language',
+      'is',
+      'explanator-ily',
+      'primary',
+      'natural',
+    ]);
+  });
+
+  test('handles Unicode hyphen (U+2010) and line-break whitespace before lowercase continuations', () => {
+    const raw = 'is explanator\u2010ily and re-\n  quired next';
+    const offsets = computeWordOffsets(raw, ['is', 'explanatorily', 'and', 'required', 'next']);
+    expect(offsets.map((o) => o && raw.slice(o.start, o.end))).toEqual([
+      'is',
+      'explanator\u2010ily',
+      'and',
+      're-\n  quired',
+      'next',
+    ]);
+  });
+
+  test('preserves hyphens before capitalized continuations such as Javier-Castellanos and post-Marxist', () => {
+    const raw = 'Javier-Castellanos notes that post-Marxist views differ.';
+    const { text: normalized } = buildNormalizedTextMap(raw);
+    expect(normalized).toBe(raw);
+
+    const offsets = computeWordOffsets(raw, [
+      'Javier-Castellanos',
+      'notes',
+      'that',
+      'post-Marxist',
+      'views',
+    ]);
+    expect(offsets.map((o) => o && raw.slice(o.start, o.end))).toEqual([
+      'Javier-Castellanos',
+      'notes',
+      'that',
+      'post-Marxist',
+      'views',
+    ]);
+  });
+
+  test('skips CJK inline reading annotations when skipInlineAnnotations is enabled', () => {
+    const base = makeBaseRangeFrom('<p>彼は憂鬱（ゆううつ）なゆう気分だった。</p>');
+    const raw = rangeTextExcludingInert(base);
+    const offsets = computeWordOffsets(raw, ['彼', 'は', '憂鬱', 'な', 'ゆう', '気分'], 0, {
+      skipInlineAnnotations: true,
+    });
+    expect(offsets).toEqual([
+      { start: 0, end: 1 },
+      { start: 1, end: 2 },
+      { start: 2, end: 4 },
+      { start: 10, end: 11 },
+      { start: 11, end: 13 },
+      { start: 13, end: 15 },
+    ]);
+    expect(offsets.map((o) => o && getTextSubRange(base, o.start, o.end)?.toString())).toEqual([
+      '彼',
+      'は',
+      '憂鬱',
+      'な',
+      'ゆう',
+      '気分',
+    ]);
+
+    // Korean Hangul base + Hanja gloss
+    const ko = '그것이 인생(人生)이다.';
+    const koOffsets = computeWordOffsets(ko, ['그것이', '인생', '이다'], 0, {
+      skipInlineAnnotations: true,
+    });
+    expect(koOffsets.map((o) => o && ko.slice(o.start, o.end))).toEqual(['그것이', '인생', '이다']);
+
+    // Disabled by default: annotation text remains matchable
+    const withAnn = computeWordOffsets(raw, ['憂鬱', 'ゆううつ', 'な']);
+    expect(withAnn.map((o) => o && raw.slice(o.start, o.end))).toEqual(['憂鬱', 'ゆううつ', 'な']);
+  });
+
+  test('multi-part sentences with wordsFrom > 0 align without drifting across normalized characters', () => {
+    // Soft hyphen + PDF line-wrap hyphen in part 1, continuation in part 2
+    const enRaw = 'The hy\u00ADphen is explanator-ily clear, and then more.';
+    const part1 = computeWordOffsets(enRaw, ['The', 'hyphen', 'is', 'explanatorily', 'clear']);
+    const wordsFromEn = part1.at(-1)!.end;
+    expect(enRaw.slice(0, wordsFromEn)).toBe('The hy\u00ADphen is explanator-ily clear');
+    const part2 = computeWordOffsets(enRaw, ['and', 'then', 'more'], wordsFromEn);
+    expect(part2.map((o) => o && enRaw.slice(o.start, o.end))).toEqual(['and', 'then', 'more']);
+
+    // Skipped CJK annotation in part 1, continuation in part 2
+    const jaRaw = '彼は憂鬱（ゆううつ）な気分、そして憂鬱（ゆううつ）になった。';
+    const jaPart1 = computeWordOffsets(jaRaw, ['彼', 'は', '憂鬱', 'な', '気分'], 0, {
+      skipInlineAnnotations: true,
+    });
+    const wordsFromJa = jaPart1.at(-1)!.end;
+    const jaPart2 = computeWordOffsets(jaRaw, ['そして', '憂鬱', 'に', 'なっ', 'た'], wordsFromJa, {
+      skipInlineAnnotations: true,
+    });
+    expect(jaPart2.map((o) => o && jaRaw.slice(o.start, o.end))).toEqual([
+      'そして',
+      '憂鬱',
+      'に',
+      'なっ',
+      'た',
+    ]);
+    expect(jaPart2[1]).toEqual({ start: 17, end: 19 });
+    expect(jaPart2[2]).toEqual({ start: 25, end: 26 });
   });
 });

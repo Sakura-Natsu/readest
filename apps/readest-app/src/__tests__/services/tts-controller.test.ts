@@ -1177,6 +1177,143 @@ describe('TTSController', () => {
       expect(addedKeys()).toEqual(['tts-highlight']);
       expect(controller.getCurrentHighlightCfi()).not.toBeNull();
     });
+
+    test('dispatchMergedSegment draws sentence highlight in word mode without clearing HIGHLIGHT_KEY', async () => {
+      await controller.initViewTTS(0);
+      controller.setHighlightGranularity('word');
+      controller.ttsClient.getCapabilities = vi.fn().mockReturnValue({
+        wordBoundaries: true,
+        mediaClock: true,
+        gapControl: false,
+        liveRateChange: false,
+      }) as unknown as typeof controller.ttsClient.getCapabilities;
+
+      const range = makeSentenceRange();
+      // Mirror foliate-js TTS: setMark invokes the highlighter callback registered at initViewTTS.
+      const ttsMock = mockView.tts as unknown as {
+        setMark: ReturnType<typeof vi.fn>;
+        getLastRange: ReturnType<typeof vi.fn>;
+        next: ReturnType<typeof vi.fn>;
+      };
+      const highlightCb = (vi
+        .mocked((await import('foliate-js/tts.js')).TTS)
+        .mock.calls.at(-1)?.[3] ?? null) as ((r: Range) => void) | null;
+      expect(highlightCb).toBeTypeOf('function');
+      ttsMock.setMark.mockImplementation(() => {
+        highlightCb!(range);
+        return range;
+      });
+      ttsMock.getLastRange.mockImplementation(() => range.cloneRange());
+
+      getOverlayer().add.mockClear();
+      getOverlayer().remove.mockClear();
+
+      controller.dispatchMergedSegment(0, {
+        offset: 0,
+        name: '0',
+        text: 'Hello brave world',
+        language: 'en',
+      });
+
+      expect(addedKeys()).toEqual(['tts-highlight']);
+      // #getHighlighter() removes before adding; dispatchSpeakMark must not clear it afterward.
+      const highlightRemovals = getOverlayer().remove.mock.calls.filter(
+        ([key]) => key === 'tts-highlight',
+      );
+      expect(highlightRemovals).toHaveLength(1);
+      expect(getOverlayer().add.mock.invocationCallOrder[0]).toBeGreaterThan(
+        getOverlayer().remove.mock.invocationCallOrder[0]!,
+      );
+      expect(controller.followsWords).toBe(false);
+    });
+
+    test('reapplyCurrentHighlight restores sentence highlight during a merged batch after page turn', async () => {
+      await controller.initViewTTS(0);
+      controller.setHighlightGranularity('word');
+      controller.ttsClient.getCapabilities = vi.fn().mockReturnValue({
+        wordBoundaries: true,
+        mediaClock: true,
+        gapControl: false,
+        liveRateChange: false,
+      }) as unknown as typeof controller.ttsClient.getCapabilities;
+
+      const range = makeSentenceRange();
+      const ttsMock = mockView.tts as unknown as {
+        setMark: ReturnType<typeof vi.fn>;
+        getLastRange: ReturnType<typeof vi.fn>;
+      };
+      ttsMock.setMark.mockReturnValue(range);
+      ttsMock.getLastRange.mockImplementation(() => range.cloneRange());
+
+      controller.state = 'playing';
+      controller.dispatchMergedSegment(0, {
+        offset: 0,
+        name: '0',
+        text: 'Hello brave world',
+        language: 'en',
+      });
+
+      getOverlayer().add.mockClear();
+      getOverlayer().remove.mockClear();
+      vi.mocked(mockView.getCFI).mockClear();
+
+      controller.reapplyCurrentHighlight();
+
+      expect(addedKeys()).toEqual(['tts-highlight']);
+      expect(getOverlayer().add.mock.invocationCallOrder[0]).toBeGreaterThan(
+        getOverlayer().remove.mock.invocationCallOrder[0]!,
+      );
+      expect(String(vi.mocked(mockView.getCFI).mock.calls[0]![1])).toBe('Hello brave world');
+    });
+
+    test('prepareSpeakWords and multi-part continuations skip CJK inline annotations when enabled', async () => {
+      document.body.innerHTML = '<p>彼は憂鬱（ゆううつ）な気分—そして走った。</p>';
+      const textNode = document.body.firstElementChild!.firstChild as Text;
+      const range = document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, textNode.length);
+
+      controller.setSkipInlineAnnotations(true);
+      await controller.initViewTTS(0);
+      controller.ttsClient.getCapabilities = vi.fn().mockReturnValue({
+        wordBoundaries: true,
+        mediaClock: true,
+        gapControl: false,
+        liveRateChange: false,
+      }) as unknown as typeof controller.ttsClient.getCapabilities;
+      mockView.tts = {
+        setMark: vi.fn().mockReturnValue(range),
+        getLastRange: vi.fn().mockImplementation(() => range.cloneRange()),
+      } as unknown as FoliateView['tts'];
+
+      // Part 1: punctuation differs (comma vs em-dash) and no word boundaries reported,
+      // exercising #endOfPart's normalized letter-counting fallback.
+      controller.dispatchSpeakMark({
+        offset: 0,
+        name: '0',
+        text: '彼は憂鬱な気分,',
+        language: 'ja',
+      });
+      controller.prepareSpeakWords([]);
+
+      // Part 2 of the same sentence: continues after the em-dash without drifting
+      // into the skipped （ゆううつ） annotation.
+      controller.dispatchSpeakMark({
+        offset: 10,
+        name: '0',
+        text: 'そして走った。',
+        language: 'ja',
+      });
+      controller.prepareSpeakWords(['そして', '走っ', 'た']);
+
+      vi.mocked(mockView.getCFI).mockClear();
+      controller.dispatchSpeakWord(0);
+      expect(String(vi.mocked(mockView.getCFI).mock.calls[0]![1])).toBe('そして');
+
+      vi.mocked(mockView.getCFI).mockClear();
+      controller.dispatchSpeakWord(1);
+      expect(String(vi.mocked(mockView.getCFI).mock.calls[0]![1])).toBe('走っ');
+    });
   });
 
   describe('tts-position event', () => {
