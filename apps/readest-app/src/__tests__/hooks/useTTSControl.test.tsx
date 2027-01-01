@@ -223,6 +223,7 @@ vi.mock('@/services/tts', () => ({
       setHighlightGranularity: vi.fn(),
       setHideTextAhead: vi.fn(),
       setSkipInlineAnnotations: vi.fn(),
+      setParagraphMergeMode: vi.fn(),
       setSkipEmbeddedTranslation: vi.fn(),
       setCustomTTSServices: vi.fn(),
       setLang: vi.fn(),
@@ -3475,6 +3476,7 @@ describe('useTTSControl background session lifecycle', () => {
     setHighlightGranularity: vi.fn(),
     setHideTextAhead: vi.fn(),
     setSkipInlineAnnotations: vi.fn(),
+    setParagraphMergeMode: vi.fn(),
     setSkipEmbeddedTranslation: vi.fn(),
     setCustomTTSServices: vi.fn(),
     drawLoopRange: vi.fn(),
@@ -4172,5 +4174,49 @@ describe('useTTSControl hide text ahead (#8715)', () => {
     } finally {
       theme.isDarkMode = false;
     }
+  });
+});
+
+describe('useTTSControl initialSpeakDetail replay (lazy activation)', () => {
+  beforeEach(() => {
+    ttsControllerInstances.length = 0;
+    pendingInitResolvers.length = 0;
+    mockSessionManager.getSessionByHash.mockReturnValue(null);
+    mockSessionManager.getActiveSession.mockReturnValue(null);
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('replays initialSpeakDetail once on mount and invokes onConsumePendingStart', async () => {
+    const onConsumePendingStart = vi.fn();
+    const detail = { bookKey: 'book-1', index: 0, oneTime: false };
+
+    const PendingStartHarness = ({ pending }: { pending: typeof detail | null }) => {
+      useTTSControl({
+        bookKey: 'book-1',
+        initialSpeakDetail: pending,
+        onConsumePendingStart,
+      });
+      return null;
+    };
+
+    const { rerender } = render(<PendingStartHarness pending={detail} />);
+    await act(async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      while (pendingInitResolvers.length > 0) pendingInitResolvers.shift()!();
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    });
+
+    expect(onConsumePendingStart).toHaveBeenCalledTimes(1);
+    expect(ttsControllerInstances).toHaveLength(1);
+
+    // Re-rendering with the same detail reference does not start a second controller.
+    rerender(<PendingStartHarness pending={detail} />);
+    await act(async () => {
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    });
+    expect(ttsControllerInstances).toHaveLength(1);
   });
 });

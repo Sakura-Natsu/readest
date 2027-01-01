@@ -33,7 +33,7 @@ import { RSVPControl } from '../rsvp';
 import MobileFooterBar from './MobileFooterBar';
 import DesktopFooterBar from './DesktopFooterBar';
 import { getFooterBarPosition, HORIZONTAL_SCROLLBAR_LIFT } from './position';
-import TTSControl from '../tts/TTSControl';
+import TTSControlShell from '../tts/TTSControlShell';
 
 const FooterBar: React.FC<FooterBarProps> = ({
   bookKey,
@@ -402,7 +402,7 @@ const FooterBar: React.FC<FooterBarProps> = ({
         <div className='bg-base-100 pointer-events-none absolute bottom-0 start-0 hidden h-[17px] w-full sm:block' />
       )}
 
-      <TTSControl bookKey={bookKey} gridInsets={gridInsets} />
+      <TTSControlShell bookKey={bookKey} gridInsets={gridInsets} />
       <RSVPControl bookKey={bookKey} gridInsets={overlayInsets} />
     </>
   );

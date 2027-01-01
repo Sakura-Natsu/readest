@@ -5,7 +5,7 @@ import { useReaderStore } from '@/store/readerStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useBookViewState } from '@/app/reader/hooks/useBookViewState';
 import { useTranslation } from '@/hooks/useTranslation';
-import { useTTSControl } from '@/app/reader/hooks/useTTSControl';
+import { type TTSSpeakDetail, useTTSControl } from '@/app/reader/hooks/useTTSControl';
 import { useSpeakerSync } from '@/app/reader/hooks/useSpeakerSync';
 import { useTTSDownloads } from '@/app/reader/hooks/useTTSDownloads';
 import { Insets } from '@/types/misc';
@@ -15,12 +15,25 @@ import TTSPlayerSheet from './TTSPlayerSheet';
 import { useSpeakerSearch } from './useSpeakerSearch';
 import { useMiniPlayerAutoHide } from './useMiniPlayerAutoHide';
 
-interface TTSControlProps {
+export interface TTSControlProps {
   bookKey: string;
   gridInsets: Insets;
+  pendingStart?: TTSSpeakDetail | null;
+  onConsumePendingStart?: () => void;
+  onMount?: () => void;
+  onUnmount?: () => void;
+  onIdle?: () => void;
 }
 
-const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
+const TTSControl: React.FC<TTSControlProps> = ({
+  bookKey,
+  gridInsets,
+  pendingStart,
+  onConsumePendingStart,
+  onMount,
+  onUnmount,
+  onIdle,
+}) => {
   const _ = useTranslation();
   const { safeAreaInsets } = useThemeStore();
   const getViewSettings = useReaderStore((s) => s.getViewSettings);
@@ -35,6 +48,8 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   const tts = useTTSControl({
     bookKey,
     onRequestHidePanel: () => setShowPlayerSheet(false),
+    initialSpeakDetail: pendingStart,
+    onConsumePendingStart,
   });
 
   const downloads = useTTSDownloads(
@@ -111,6 +126,37 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
       return () => clearTimeout(unmountTimeout);
     }
   }, [showBackButton]);
+
+  useEffect(() => {
+    onMount?.();
+    return () => {
+      onUnmount?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (
+      !onIdle ||
+      pendingStart != null ||
+      tts.isTTSActive ||
+      tts.showIndicator ||
+      tts.isAdopting ||
+      showPlayerSheet ||
+      shouldMountBackButton
+    ) {
+      return;
+    }
+    onIdle();
+  }, [
+    onIdle,
+    pendingStart,
+    tts.isTTSActive,
+    tts.showIndicator,
+    tts.isAdopting,
+    showPlayerSheet,
+    shouldMountBackButton,
+  ]);
 
   // The full player opens whenever the mini player shows, even while the
   // clients initialize: it fills in its voices once they are ready.
