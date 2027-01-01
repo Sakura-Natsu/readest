@@ -189,6 +189,11 @@ pub struct PlayoutControlRequest {
     // file queued. iOS "set-self-signed-streams": the URL prefixes whose streams
     // may present a self-signed certificate (#8998).
     pub paths: Option<Vec<String>>,
+    // Optional client-generated correlation token passed on "start-session"
+    // and echoed in native playout events and position responses so JS can
+    // reject trailing events from an aborted session before startup resolves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -205,6 +210,8 @@ pub struct PlayoutControlResponse {
 #[serde(rename_all = "camelCase")]
 pub struct PlayoutPositionResponse {
     pub session: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<i64>,
     pub index: i32,
     pub position_ms: f64,
     pub playing: bool,
@@ -344,5 +351,48 @@ mod tests {
         assert!(minimal_json.get("playbackRate").is_none());
         assert!(minimal_json.get("skipBackwardSec").is_none());
         assert!(minimal_json.get("skipForwardSec").is_none());
+    }
+
+    #[test]
+    fn playout_control_and_position_keep_optional_session_token() {
+        let request: PlayoutControlRequest = serde_json::from_value(serde_json::json!({
+            "action": "start-session",
+            "sessionToken": 42,
+        }))
+        .unwrap();
+        let forwarded = serde_json::to_value(&request).unwrap();
+        assert_eq!(forwarded["sessionToken"], 42);
+
+        let without_token: PlayoutControlRequest = serde_json::from_value(serde_json::json!({
+            "action": "start-session",
+        }))
+        .unwrap();
+        assert!(serde_json::to_value(&without_token)
+            .unwrap()
+            .get("sessionToken")
+            .is_none());
+
+        let position: PlayoutPositionResponse = serde_json::from_value(serde_json::json!({
+            "session": 5,
+            "sessionToken": 42,
+            "index": 0,
+            "positionMs": 1200.0,
+            "playing": true,
+        }))
+        .unwrap();
+        assert_eq!(serde_json::to_value(&position).unwrap()["sessionToken"], 42);
+
+        let position_without_token: PlayoutPositionResponse =
+            serde_json::from_value(serde_json::json!({
+                "session": 5,
+                "index": 0,
+                "positionMs": 1200.0,
+                "playing": true,
+            }))
+            .unwrap();
+        assert!(serde_json::to_value(&position_without_token)
+            .unwrap()
+            .get("sessionToken")
+            .is_none());
     }
 }

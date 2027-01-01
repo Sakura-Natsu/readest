@@ -31,6 +31,7 @@ impl Player {
         let (sender, receiver) = mpsc::channel();
         let position = Arc::new(Mutex::new(PlayoutPositionResponse {
             session: 0,
+            session_token: None,
             index: -1,
             position_ms: 0.,
             playing: false,
@@ -100,6 +101,7 @@ impl Player {
         let p = self.position.lock().unwrap();
         PlayoutPositionResponse {
             session: p.session,
+            session_token: p.session_token,
             index: p.index,
             position_ms: p.position_ms,
             playing: p.playing,

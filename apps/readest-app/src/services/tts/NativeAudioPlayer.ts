@@ -19,6 +19,7 @@ import type { WebAudioPlayerEvent } from './WebAudioPlayer';
 
 interface PlayoutPosition {
   session: number;
+  sessionToken?: number;
   index: number;
   positionMs: number;
   playing: boolean;
@@ -27,6 +28,7 @@ interface PlayoutPosition {
 interface PlayoutEvent {
   type: string;
   session: number;
+  sessionToken?: number;
   index?: number;
 }
 
@@ -67,11 +69,32 @@ export class NativeAudioPlayer implements TTSAudioPlayer {
   #userPaused = false;
   #rate = 1;
   #pollTimer: ReturnType<typeof setInterval> | null = null;
+  #visibilityHandler: (() => void) | null = null;
   #cache = { index: -1, mediaSec: 0, playing: false, at: 0 };
 
   // Interface parity with WebAudioPlayer.ensureContext (no context to warm).
   async ensureContext(): Promise<void> {
+    this.#ensureVisibilityListener();
     await this.#ensureListener();
+  }
+
+  #isDocumentVisible(): boolean {
+    return typeof document === 'undefined' || document.visibilityState === 'visible';
+  }
+
+  #ensureVisibilityListener(): void {
+    if (typeof document === 'undefined' || this.#visibilityHandler) return;
+    this.#visibilityHandler = () => {
+      if (!this.#isDocumentVisible()) {
+        this.#stopPolling();
+        return;
+      }
+      if (this.#session && !this.#userPaused) {
+        this.#startPolling();
+        void this.#poll();
+      }
+    };
+    document.addEventListener('visibilitychange', this.#visibilityHandler);
   }
 
   async #ensureListener(): Promise<void> {
@@ -89,11 +112,12 @@ export class NativeAudioPlayer implements TTSAudioPlayer {
 
   startSession(onEvent: (event: WebAudioPlayerEvent) => void): number {
     this.abortSession();
+    this.#ensureVisibilityListener();
     const generation = ++this.#generation;
     const session: NativePlayerSession = {
       generation,
       nativeSession: invoke<{ session: number }>('plugin:native-tts|playout_control', {
-        payload: { action: 'start-session' },
+        payload: { action: 'start-session', sessionToken: generation },
       }).then((res) => {
         session.resolvedNativeSession = res.session;
         return res.session;
@@ -169,6 +193,7 @@ export class NativeAudioPlayer implements TTSAudioPlayer {
 
   async pauseContext(): Promise<void> {
     this.#userPaused = true;
+    this.#stopPolling();
     // Freeze where the clock has got to, not at the last poll: dropping back
     // to it would step the word highlight backwards on pause.
     const now = performance.now();
@@ -182,8 +207,11 @@ export class NativeAudioPlayer implements TTSAudioPlayer {
   async resumeContext(): Promise<void> {
     this.#userPaused = false;
     await invoke('plugin:native-tts|playout_control', { payload: { action: 'resume' } });
-    // Like a chunk start: the clock runs again once a poll sees AVPlayer playing.
-    void this.#poll();
+    if (this.#session && !this.#userPaused && this.#isDocumentVisible()) {
+      this.#startPolling();
+      // Like a chunk start: the clock runs again once a poll sees AVPlayer playing.
+      void this.#poll();
+    }
   }
 
   isUserPaused(): boolean {
@@ -211,6 +239,10 @@ export class NativeAudioPlayer implements TTSAudioPlayer {
   async shutdown(): Promise<void> {
     this.abortSession();
     this.#stopPolling();
+    if (typeof document !== 'undefined' && this.#visibilityHandler) {
+      document.removeEventListener('visibilitychange', this.#visibilityHandler);
+      this.#visibilityHandler = null;
+    }
     if (this.#listener) {
       const listener = this.#listener;
       this.#listener = null;
@@ -222,7 +254,11 @@ export class NativeAudioPlayer implements TTSAudioPlayer {
   #onNativeEvent(event: PlayoutEvent): void {
     const session = this.#session;
     if (!session) return;
-    // Events for a previous native session can trail an abort/restart.
+    // Events for a previous native session can trail an abort/restart, including
+    // before start-session resolves its native session id.
+    if (event.sessionToken !== session.generation) {
+      return;
+    }
     if (session.resolvedNativeSession !== null && event.session !== session.resolvedNativeSession) {
       return;
     }
@@ -246,6 +282,7 @@ export class NativeAudioPlayer implements TTSAudioPlayer {
 
   #startPolling(): void {
     this.#stopPolling();
+    if (!this.#session || this.#userPaused || !this.#isDocumentVisible()) return;
     this.#pollTimer = setInterval(() => {
       void this.#poll();
     }, POLL_INTERVAL_MS);
@@ -260,10 +297,24 @@ export class NativeAudioPlayer implements TTSAudioPlayer {
 
   async #poll(): Promise<void> {
     const session = this.#session;
-    if (!session || session.resolvedNativeSession === null) return;
+    if (
+      !session ||
+      session.resolvedNativeSession === null ||
+      this.#userPaused ||
+      !this.#isDocumentVisible()
+    ) {
+      return;
+    }
     try {
       const pos = await invoke<PlayoutPosition>('plugin:native-tts|playout_position');
-      if (this.#session !== session || pos.session !== session.resolvedNativeSession) return;
+      if (
+        this.#session !== session ||
+        this.#userPaused ||
+        pos.session !== session.resolvedNativeSession ||
+        (pos.sessionToken !== undefined && pos.sessionToken !== session.generation)
+      ) {
+        return;
+      }
       if (pos.index >= 0) {
         this.#cache = {
           index: pos.index,
