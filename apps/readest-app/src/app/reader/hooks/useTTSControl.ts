@@ -125,6 +125,23 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   // followInScrolledView).
   const jumpNextFollowRef = useRef(false);
   const pageFollowTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pageFollowTickRef = useRef<(() => void) | null>(null);
+
+  const pausePageFollow = useCallback(() => {
+    if (pageFollowTimerRef.current === null) return;
+    clearInterval(pageFollowTimerRef.current);
+    pageFollowTimerRef.current = null;
+  }, []);
+
+  const stopPageFollow = useCallback(() => {
+    pausePageFollow();
+    pageFollowTickRef.current = null;
+  }, [pausePageFollow]);
+
+  const resumePageFollow = useCallback(() => {
+    if (!pageFollowTickRef.current || pageFollowTimerRef.current !== null) return;
+    pageFollowTimerRef.current = setInterval(pageFollowTickRef.current, PAGE_FOLLOW_INTERVAL_MS);
+  }, []);
   const previousSectionLabelRef = useRef<string | undefined>(undefined);
   const ttsControllerRef = useRef<TTSController | null>(null);
   const isStartingTTSRef = useRef(false);
@@ -505,12 +522,6 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       });
     };
 
-    const stopPageFollow = () => {
-      if (pageFollowTimerRef.current === null) return;
-      clearInterval(pageFollowTimerRef.current);
-      pageFollowTimerRef.current = null;
-    };
-
     // A sentence can be laid out across a page break, and its mark fires only
     // once, at the start. Word-reporting engines follow each word onto the next
     // page; a recorded narration is timed per phrase, so between two marks there
@@ -551,10 +562,18 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       // Nothing of this sentence is off the page: no follow needed.
       if (breakAt() === null) return;
 
-      pageFollowTimerRef.current = setInterval(() => {
+      let turning = false;
+      const tick = () => {
         const controller = ttsControllerRef.current;
         const currentView = getView(bookKey);
-        if (!controller || !currentView || controller.state !== 'playing') {
+        if (!controller || !currentView) {
+          stopPageFollow();
+          return;
+        }
+        // Keep page follow alive across paused states so resuming mid-sentence
+        // still turns the page when audio reaches the break.
+        if (controller.state.includes('paused')) return;
+        if (controller.state !== 'playing') {
           stopPageFollow();
           return;
         }
@@ -564,6 +583,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           stopPageFollow();
           return;
         }
+        // Wait for an animated page turn to settle before re-evaluating breakAt().
+        if (turning) return;
         const contents = currentView.renderer.getContents();
         if (contents.some(({ doc }) => (doc.getSelection()?.toString().length ?? 0) > 0)) return;
         if (isTypingNote()) return;
@@ -581,8 +602,24 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           stopPageFollow();
           return;
         }
-        if (progress >= breakFraction) currentView.renderer.next();
-      }, PAGE_FOLLOW_INTERVAL_MS);
+        if (progress >= breakFraction) {
+          turning = true;
+          void (async () => {
+            try {
+              await currentView.renderer.next();
+            } catch {
+              // Ignore rejected/aborted page turns; the lock still releases in finally.
+            } finally {
+              turning = false;
+            }
+          })();
+        }
+      };
+
+      pageFollowTickRef.current = tick;
+      if (ttsController.state === 'playing') {
+        resumePageFollow();
+      }
     };
 
     const handleHighlightMark = (e: Event) => {
@@ -748,10 +785,14 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         setIsPlaying(true);
         setIsPaused(false);
         playbackStateRef.current = 'playing';
+        resumePageFollow();
       } else if (state.includes('paused')) {
         setIsPlaying(false);
         setIsPaused(true);
         playbackStateRef.current = 'paused';
+        pausePageFollow();
+      } else if (state === 'stopped') {
+        stopPageFollow();
       }
     };
 
@@ -843,6 +884,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       // The view is still gliding to the voice: it hasn't been left behind.
       if (view && isFollowGliding(view)) return;
       followingTTSLocationRef.current = false;
+      stopPageFollow();
       setShowBackToCurrentTTSLocation(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -915,10 +957,11 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   useEffect(() => {
     if (showBackToCurrentTTSLocation) {
       followingTTSLocationRef.current = false;
+      stopPageFollow();
     } else {
       followingTTSLocationRef.current = true;
     }
-  }, [showBackToCurrentTTSLocation]);
+  }, [showBackToCurrentTTSLocation, stopPageFollow]);
 
   // The reader scrolling the view leaves follow mode as they scroll (#8310).
   // Foliate reports a scrolled position only once the scroll has paused for
@@ -946,6 +989,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         return;
       if (!touching && Date.now() - wheelAt > WHEEL_SCROLL_MS) return;
       followingTTSLocationRef.current = false;
+      stopPageFollow();
       setShowBackToCurrentTTSLocation(true);
     };
     window.addEventListener('message', handleInput);
@@ -1136,6 +1180,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const handleStop = useCallback(
     async (bookKey: string) => {
       const ttsController = ttsControllerRef.current;
+      stopPageFollow();
       // Reset all UI/session state up front — including the TTS toggle
       // (ttsEnabled) and indicator that color the TTS icon — so disabling TTS
       // always takes effect immediately. The teardown below is best-effort and

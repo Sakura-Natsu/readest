@@ -223,6 +223,7 @@ vi.mock('@/services/tts', () => ({
       setHighlightGranularity: vi.fn(),
       setHideTextAhead: vi.fn(),
       setSkipInlineAnnotations: vi.fn(),
+      setParagraphMergeMode: vi.fn(),
       setSkipEmbeddedTranslation: vi.fn(),
       setCustomTTSServices: vi.fn(),
       setLang: vi.fn(),
@@ -1554,6 +1555,212 @@ describe('useTTSControl handleHighlightMark cross-section navigation', () => {
       });
 
       expect(mockView.renderer.next).not.toHaveBeenCalled();
+    } finally {
+      mockView.renderer.end = 0;
+      mockView.renderer.next = vi.fn();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps page follow alive across pause and resumes turning when playback returns to playing', async () => {
+    vi.useFakeTimers();
+    try {
+      const handler = await setupAndCaptureHighlightHandler();
+      const controller = ttsControllerInstances[0] as unknown as {
+        addEventListener: { mock: { calls: [string, (e: Event) => void][] } };
+        speak: ReturnType<typeof vi.fn>;
+        getSentenceProgress: ReturnType<typeof vi.fn>;
+        state: string;
+      };
+      // Simulate controller.speak() taking over so handleStateChange processes state transitions.
+      controller.speak.mock.calls[0]![3]();
+      const emitState = (state: string) => {
+        const event = new CustomEvent('tts-state-change', { detail: { state } });
+        for (const [name, listener] of controller.addEventListener.mock.calls) {
+          if (name === 'tts-state-change') listener(event);
+        }
+      };
+
+      controller.state = 'playing';
+      vi.mocked(pageBreakFraction).mockReturnValue(0.75);
+      mockView.renderer.end = 528;
+      mockView.resolveCFI.mockReturnValue({ index: 0, anchor: () => new Range() });
+      controller.getSentenceProgress.mockReturnValue(0.2);
+
+      await act(async () => {
+        handler(new CustomEvent('tts-highlight-mark', { detail: { cfi: 'epubcfi(/6/4!/4/2)' } }));
+      });
+
+      // Pause mid-sentence via tts-state-change.
+      controller.state = 'paused';
+      await act(async () => {
+        emitState('paused');
+      });
+
+      // Even if progress were past breakFraction while paused, no turn occurs.
+      controller.getSentenceProgress.mockReturnValue(0.8);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(mockView.renderer.next).not.toHaveBeenCalled();
+
+      // Resume playback: page follow resumes automatically and turns the page.
+      controller.state = 'playing';
+      await act(async () => {
+        emitState('playing');
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(mockView.renderer.next).toHaveBeenCalledTimes(1);
+    } finally {
+      mockView.renderer.end = 0;
+      mockView.renderer.next = vi.fn();
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels page follow immediately on terminal stopped state or new highlight mark', async () => {
+    vi.useFakeTimers();
+    try {
+      const handler = await setupAndCaptureHighlightHandler();
+      const controller = ttsControllerInstances[0] as unknown as {
+        addEventListener: { mock: { calls: [string, (e: Event) => void][] } };
+        speak: ReturnType<typeof vi.fn>;
+        getSentenceProgress: ReturnType<typeof vi.fn>;
+        state: string;
+      };
+      controller.speak.mock.calls[0]![3]();
+      const emitState = (state: string) => {
+        const event = new CustomEvent('tts-state-change', { detail: { state } });
+        for (const [name, listener] of controller.addEventListener.mock.calls) {
+          if (name === 'tts-state-change') listener(event);
+        }
+      };
+
+      controller.state = 'playing';
+      vi.mocked(pageBreakFraction).mockReturnValue(0.75);
+      mockView.renderer.end = 528;
+      mockView.resolveCFI.mockReturnValue({ index: 0, anchor: () => new Range() });
+      controller.getSentenceProgress.mockReturnValue(0.2);
+
+      await act(async () => {
+        handler(new CustomEvent('tts-highlight-mark', { detail: { cfi: 'epubcfi(/6/4!/4/2)' } }));
+      });
+
+      // Terminal stop cancels page follow permanently even if state later becomes playing.
+      controller.state = 'stopped';
+      await act(async () => {
+        emitState('stopped');
+      });
+      controller.state = 'playing';
+      controller.getSentenceProgress.mockReturnValue(0.9);
+      await act(async () => {
+        emitState('playing');
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(mockView.renderer.next).not.toHaveBeenCalled();
+
+      // Start a new sentence that spans a page, then supersede it with one that fits.
+      controller.getSentenceProgress.mockReturnValue(0.2);
+      await act(async () => {
+        handler(new CustomEvent('tts-highlight-mark', { detail: { cfi: 'epubcfi(/6/4!/4/4)' } }));
+      });
+      vi.mocked(pageBreakFraction).mockReturnValue(null);
+      controller.getSentenceProgress.mockReturnValue(0.9);
+      await act(async () => {
+        handler(new CustomEvent('tts-highlight-mark', { detail: { cfi: 'epubcfi(/6/4!/4/6)' } }));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(mockView.renderer.next).not.toHaveBeenCalled();
+    } finally {
+      mockView.renderer.end = 0;
+      mockView.renderer.next = vi.fn();
+      vi.useRealTimers();
+    }
+  });
+
+  it('guards animated renderer.next() with an in-flight lock so a 500 ms turn fires once per break', async () => {
+    vi.useFakeTimers();
+    try {
+      const handler = await setupAndCaptureHighlightHandler();
+      const controller = ttsControllerInstances[0] as unknown as {
+        getSentenceProgress: ReturnType<typeof vi.fn>;
+        state: string;
+      };
+      controller.state = 'playing';
+
+      // Break stays at 0.5 until the 500 ms animation finishes, then clears (null).
+      let currentBreak: number | null = 0.5;
+      vi.mocked(pageBreakFraction).mockImplementation(() => currentBreak);
+      mockView.renderer.end = 528;
+      mockView.resolveCFI.mockReturnValue({ index: 0, anchor: () => new Range() });
+      controller.getSentenceProgress.mockReturnValue(0.6);
+
+      mockView.renderer.next = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            setTimeout(() => {
+              currentBreak = null;
+              resolve();
+            }, 500);
+          }),
+      );
+
+      await act(async () => {
+        handler(new CustomEvent('tts-highlight-mark', { detail: { cfi: 'epubcfi(/6/4!/4/2)' } }));
+      });
+
+      // Advance across multiple 200 ms polling intervals while the 500 ms turn is in flight.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+
+      expect(mockView.renderer.next).toHaveBeenCalledTimes(1);
+    } finally {
+      mockView.renderer.end = 0;
+      mockView.renderer.next = vi.fn();
+      vi.useRealTimers();
+    }
+  });
+
+  it('releases the in-flight page-turn lock in finally when renderer.next() rejects', async () => {
+    vi.useFakeTimers();
+    try {
+      const handler = await setupAndCaptureHighlightHandler();
+      const controller = ttsControllerInstances[0] as unknown as {
+        getSentenceProgress: ReturnType<typeof vi.fn>;
+        state: string;
+      };
+      controller.state = 'playing';
+
+      let currentBreak: number | null = 0.5;
+      vi.mocked(pageBreakFraction).mockImplementation(() => currentBreak);
+      mockView.renderer.end = 528;
+      mockView.resolveCFI.mockReturnValue({ index: 0, anchor: () => new Range() });
+      controller.getSentenceProgress.mockReturnValue(0.6);
+
+      mockView.renderer.next = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('animation aborted'))
+        .mockImplementationOnce(async () => {
+          currentBreak = null;
+        });
+
+      await act(async () => {
+        handler(new CustomEvent('tts-highlight-mark', { detail: { cfi: 'epubcfi(/6/4!/4/2)' } }));
+      });
+
+      // First tick triggers the rejecting turn; second tick must still be able to turn.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+
+      expect(mockView.renderer.next).toHaveBeenCalledTimes(2);
     } finally {
       mockView.renderer.end = 0;
       mockView.renderer.next = vi.fn();
@@ -3475,6 +3682,7 @@ describe('useTTSControl background session lifecycle', () => {
     setHighlightGranularity: vi.fn(),
     setHideTextAhead: vi.fn(),
     setSkipInlineAnnotations: vi.fn(),
+    setParagraphMergeMode: vi.fn(),
     setSkipEmbeddedTranslation: vi.fn(),
     setCustomTTSServices: vi.fn(),
     drawLoopRange: vi.fn(),

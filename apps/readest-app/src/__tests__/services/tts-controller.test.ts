@@ -2724,6 +2724,99 @@ describe('TTSController', () => {
       expect(anchor(docs[1]!).startContainer.textContent).toBe('Chunk 1.');
       expect(controller.getSectionIndex()).toBe(0);
     });
+
+    test('advances across a chunk boundary while detached without calling renderer.goTo or restarting at paragraph 0', async () => {
+      await arriveAtChunkEnd(0);
+      const fullDoc = new DOMParser().parseFromString(
+        '<html><body><p>Chunk 0.</p><p>Chunk 1.</p><p>Chunk 2.</p></body></html>',
+        'text/html',
+      );
+      const section0 = (
+        mockView.book as unknown as { sections: { createDocument: ReturnType<typeof vi.fn> }[] }
+      ).sections[0]!;
+      section0.createDocument.mockResolvedValue(fullDoc);
+
+      // Simulate renderer closed on detach: goTo would throw if invoked.
+      goTo.mockImplementation(() => {
+        throw new Error('renderer closed');
+      });
+      controller.detachView();
+
+      const { TTS } = await import('foliate-js/tts.js');
+      await controller.forward(false, true);
+      await flush();
+
+      expect(goTo).not.toHaveBeenCalled();
+      expect(controller.getSectionIndex()).toBe(0);
+      expect(controller.state).toBe('playing');
+      expect(vi.mocked(TTS).mock.calls.at(-1)![0]).toBe(fullDoc);
+      const nextTts = vi.mocked(TTS).mock.results.at(-1)!.value as {
+        from: ReturnType<typeof vi.fn>;
+        start: ReturnType<typeof vi.fn>;
+      };
+      expect(nextTts.from).toHaveBeenCalledTimes(1);
+      expect(nextTts.start).not.toHaveBeenCalled();
+      const [range] = nextTts.from.mock.calls[0]! as [Range];
+      expect(range.startContainer.textContent).toBe('Chunk 1.');
+    });
+
+    test('steps backward across a chunk boundary while detached without calling renderer.goTo', async () => {
+      await arriveAtChunkEnd(2);
+      const fullDoc = new DOMParser().parseFromString(
+        '<html><body><p>Chunk 0.</p><p>Chunk 1.</p><p>Chunk 2.</p></body></html>',
+        'text/html',
+      );
+      const section0 = (
+        mockView.book as unknown as { sections: { createDocument: ReturnType<typeof vi.fn> }[] }
+      ).sections[0]!;
+      section0.createDocument.mockResolvedValue(fullDoc);
+
+      goTo.mockImplementation(() => {
+        throw new Error('renderer closed');
+      });
+      controller.detachView();
+      const tts = mockView.tts as unknown as Record<string, ReturnType<typeof vi.fn>>;
+      tts['prev'] = vi.fn().mockReturnValue(undefined);
+
+      const { TTS } = await import('foliate-js/tts.js');
+      await controller.backward();
+      await flush();
+
+      expect(goTo).not.toHaveBeenCalled();
+      expect(controller.getSectionIndex()).toBe(0);
+      expect(controller.state).toBe('playing');
+      expect(vi.mocked(TTS).mock.calls.at(-1)![0]).toBe(fullDoc);
+      const prevTts = vi.mocked(TTS).mock.results.at(-1)!.value as {
+        from: ReturnType<typeof vi.fn>;
+        start: ReturnType<typeof vi.fn>;
+      };
+      expect(prevTts.from).toHaveBeenCalledTimes(1);
+      expect(prevTts.start).not.toHaveBeenCalled();
+      const [range] = prevTts.from.mock.calls[0]! as [Range];
+      expect(range.startContainer.textContent).toBe('Chunk 1.');
+    });
+
+    test('stopAtChapterEnd still crosses internal chunk boundaries while detached', async () => {
+      await arriveAtChunkEnd(0);
+      const fullDoc = new DOMParser().parseFromString(
+        '<html><body><p>Chunk 0.</p><p>Chunk 1.</p><p>Chunk 2.</p></body></html>',
+        'text/html',
+      );
+      const section0 = (
+        mockView.book as unknown as { sections: { createDocument: ReturnType<typeof vi.fn> }[] }
+      ).sections[0]!;
+      section0.createDocument.mockResolvedValue(fullDoc);
+
+      controller.stopAtChapterEnd = true;
+      controller.detachView();
+
+      await controller.forward(false, true);
+      await flush();
+
+      expect(goTo).not.toHaveBeenCalled();
+      expect(controller.getSectionIndex()).toBe(0);
+      expect(controller.state).toBe('playing');
+    });
   });
 
   describe('sentence stepping (#5233)', () => {
