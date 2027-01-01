@@ -3,6 +3,7 @@ import { getReadestVoiceAPIBaseUrl } from '@/services/environment';
 import { getAccessToken, getSubscriptionPlan, isVoiceTierInPlan } from '@/utils/access';
 import { fetchWithAuth } from '@/utils/fetch';
 import { readNDJSON } from '@/utils/ndjson';
+import { getSpokenText } from '../spokenText';
 import { estimateSentenceSeconds } from '../ttsDuration';
 import type { TTSVoice } from '../types';
 import {
@@ -127,6 +128,7 @@ export const fetchReadestVoicePreview = async (
   signal: AbortSignal,
 ): Promise<ArrayBuffer> => {
   previewClientId ??= crypto.randomUUID();
+  const text = getSpokenText(req.text, req.lang)?.text ?? req.text;
   const res = await fetchWithAuth(`${getReadestVoiceAPIBaseUrl()}/tts/readest/stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -134,7 +136,7 @@ export const fetchReadestVoicePreview = async (
       client: previewClientId,
       lane: 'preview',
       lang: req.lang,
-      segments: [{ id: 'preview', text: req.text, voice: req.voice }],
+      segments: [{ id: 'preview', text, voice: req.voice }],
     }),
     signal,
   });
@@ -220,6 +222,11 @@ export class ReadestVoiceProvider implements SpeechProvider {
   compareVoices(a: TTSVoice, b: TTSVoice): number {
     const rank = (voice: TTSVoice) => (voice.tier === 'pro' ? 1 : 0);
     return rank(a) - rank(b) || a.name.localeCompare(b.name);
+  }
+
+  // Audio cached before the text was spelled out for the voice is not replayed.
+  cacheScope(req: SpeechSynthesisRequest): string {
+    return getSpokenText(req.text, req.lang) ? 'spoken-1' : '';
   }
 
   // Boots a worker when the voice picker opens; once per provider.
@@ -521,7 +528,12 @@ export class ReadestVoiceProvider implements SpeechProvider {
     const controller = new AbortController();
     const window = { entries, controller };
     lane.inflight.push(window);
-    const byId = new Map(entries.map((entry, i) => [`s${i}`, entry]));
+    const byId = new Map(
+      entries.map((entry, i) => [
+        `s${i}`,
+        { entry, spoken: getSpokenText(entry.req.text, entry.req.lang) },
+      ]),
+    );
     let busy = false;
     try {
       // fetchWithAuth throws on non-OK responses with the route's flat error
@@ -530,7 +542,11 @@ export class ReadestVoiceProvider implements SpeechProvider {
         client: this.#clientId,
         lane: lane.name,
         lang: entries[0]!.req.lang,
-        segments: [...byId].map(([id, e]) => ({ id, text: e.req.text, voice: e.req.voice })),
+        segments: [...byId].map(([id, { entry, spoken }]) => ({
+          id,
+          text: spoken?.text ?? entry.req.text,
+          voice: entry.req.voice,
+        })),
       });
       const body = job
         ? await this.#collectJob(request, controller.signal)
@@ -550,15 +566,17 @@ export class ReadestVoiceProvider implements SpeechProvider {
           endError = typeof line.error === 'string' ? line.error : undefined;
           break;
         }
-        const entry = typeof line.id === 'string' ? byId.get(line.id) : undefined;
-        if (!entry || entry.settled) continue;
+        const item = typeof line.id === 'string' ? byId.get(line.id) : undefined;
+        if (!item || item.entry.settled) continue;
+        const { entry, spoken } = item;
         if (typeof line.audio === 'string') {
           entry.settled = true;
+          const boundaries = Array.isArray(line.boundaries)
+            ? (line.boundaries as TTSWordBoundary[])
+            : [];
           entry.resolve({
             audio: decodeBase64(line.audio),
-            boundaries: Array.isArray(line.boundaries)
-              ? (line.boundaries as TTSWordBoundary[])
-              : [],
+            boundaries: spoken ? spoken.toSourceBoundaries(boundaries) : boundaries,
           });
         } else {
           this.#fail(entry, new SpeechSynthesisPermanentError('synthesis failed'));

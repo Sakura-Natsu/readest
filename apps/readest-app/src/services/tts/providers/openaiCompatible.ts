@@ -10,6 +10,7 @@
 import type { TTSWordBoundary } from '@/libs/edgeTTS';
 import { getAIFetch } from '@/services/ai/utils/httpFetch';
 import type { CustomTTSService } from '@/types/customTTS';
+import { getSpokenText } from '../spokenText';
 import { MULTILINGUAL_LANG, type TTSVoice, type TTSVoicesGroup } from '../types';
 import {
   type SpeechProvider,
@@ -401,11 +402,26 @@ interface ElevenLabsTimedSpeech {
   } | null;
 }
 
+const createWordSegmenter = (lang?: string): Intl.Segmenter => {
+  if (lang) {
+    try {
+      return new Intl.Segmenter(lang, { granularity: 'word' });
+    } catch {
+      // Fall back to default locale if `lang` is not a valid BCP-47 tag.
+    }
+  }
+  return new Intl.Segmenter(undefined, { granularity: 'word' });
+};
+
 // ElevenLabs answers with the whole MP3 in Base64 and the start and end of
 // each character of the text, in seconds. A word runs from its first
 // character's start to its last one's end; Intl.Segmenter finds the words,
 // also in text written without spaces.
-const decodeElevenLabs = async (res: Response, text: string): Promise<SpeechSynthesisResult> => {
+const decodeElevenLabs = async (
+  res: Response,
+  text: string,
+  lang?: string,
+): Promise<SpeechSynthesisResult> => {
   const { audio_base64, alignment } = (await res.json()) as ElevenLabsTimedSpeech;
   const binary = atob(audio_base64 ?? '');
   if (!binary) throw new Error('ElevenLabs returned no audio');
@@ -419,7 +435,7 @@ const decodeElevenLabs = async (res: Response, text: string): Promise<SpeechSynt
   // it, in case it writes a curly apostrophe straight, as Fish does.
   const spoken = characters.join('');
   const source = spoken.length === text.length ? text : spoken;
-  const words = new Intl.Segmenter(undefined, { granularity: 'word' }).segment(source);
+  const words = createWordSegmenter(lang).segment(source);
   const boundaries = [...words].flatMap(({ segment, index, isWordLike }) => {
     if (!isWordLike) return [];
     const first = owner[index]!;
@@ -625,11 +641,13 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     const service = this.#resolve(req.voice)?.service;
     // Only a non-MP3 format joins the key, so existing MP3 caches stay valid.
     const format = service?.responseFormat;
+    const spoken = getSpokenText(req.text, req.lang);
     return JSON.stringify([
       service?.baseUrl,
       service?.model,
       service?.instructions,
       ...(format && format !== 'mp3' ? [format] : []),
+      ...(spoken ? ['spoken-1'] : []),
     ]);
   }
 
@@ -663,11 +681,14 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
       );
     }
 
+    const spoken = getSpokenText(req.text, req.lang);
+    const spokenText = spoken?.text ?? req.text;
+
     // Fish and ElevenLabs take text in square brackets as a direction for the
     // voice (`[whispers]`) and a word or two in angle brackets as markup
     // (`<break/>`), but in a book it is text to read. Anything else between
     // `<` and `>` is read as it is, as in `x<y, then z>w` and `x<y-z>w`.
-    const sanitizedText = req.text
+    const sanitizedText = spokenText
       .replace(/[[\]]/g, ' ')
       .replace(
         /<\/?(?!\p{L}[-/][\p{L}\p{N}]>)(\p{L}(?:[\p{L}\p{M}\p{N}_.'’/-]|:(?!\/)|&(?!&))*?[!?]*(?:\s+[\p{L}\p{N}][^\s<>]*?)?)\s*\/?>/gu,
@@ -678,13 +699,13 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           model: service.model,
           messages: [
             ...(service.instructions ? [{ role: 'user', content: service.instructions }] : []),
-            { role: 'assistant', content: req.text },
+            { role: 'assistant', content: spokenText },
           ],
           audio: { format: 'mp3', voice },
         }
       : isVercelGateway
         ? {
-            text: isVercelFishModel(service) ? sanitizedText : req.text,
+            text: isVercelFishModel(service) ? sanitizedText : spokenText,
             voice,
             ...(service.responseFormat !== 'none' && {
               outputFormat: service.responseFormat ?? 'mp3',
@@ -693,7 +714,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           }
         : {
             model: service.model,
-            input: req.text,
+            input: spokenText,
             voice,
             ...(service.responseFormat !== 'none' && {
               response_format: service.responseFormat ?? 'mp3',
@@ -766,8 +787,18 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           }
           throw new Error(message);
         }
-        if (isFish) return await decodeFishStream(res, sanitizedText);
-        if (isElevenLabs) return await decodeElevenLabs(res, sanitizedText);
+        if (isFish) {
+          const result = await decodeFishStream(res, sanitizedText);
+          return spoken
+            ? { ...result, boundaries: spoken.toSourceBoundaries(result.boundaries) }
+            : result;
+        }
+        if (isElevenLabs) {
+          const result = await decodeElevenLabs(res, sanitizedText, req.lang);
+          return spoken
+            ? { ...result, boundaries: spoken.toSourceBoundaries(result.boundaries) }
+            : result;
+        }
         const audio = isMiMo
           ? await decodeMiMoAudio(res)
           : isVercelGateway

@@ -2803,7 +2803,7 @@ export class TTSController extends EventTarget {
     ssml = ssml
       .replace(/<emphasis[^>]*>([^<]+)<\/emphasis>/g, '$1')
       .replace(/[–—]/g, ',')
-      .replace('<break/>', ' ')
+      .replace(/<break\/>/g, ' ')
       .replace(/\.{3,}/g, '   ')
       .replace(/……/g, '  ')
       .replace(/\*/g, ' ')
@@ -3532,6 +3532,7 @@ export class TTSController extends EventTarget {
     if (this.#ttsDoc) this.#setPDFTextLang(this.#ttsDoc);
     // The engine chosen for this language (its default voice) wins over the
     // global one; the book's own narration wins over both.
+    const previousClient = this.ttsClient;
     const preferred = TTSUtils.getPreferredClientForLang(lang);
     const languageClient = this.#availableClients.find((client) => client.name === preferred);
     if (languageClient && !this.narrationActive) this.ttsClient = languageClient;
@@ -3551,7 +3552,14 @@ export class TTSController extends EventTarget {
       (this.ttsClient === this.ttsReadestClient && !speaks(this.ttsReadestVoices)) ||
       (this.ttsClient === this.ttsCustomClient && !speaks(this.ttsCustomVoices))
     ) {
-      this.ttsClient = this.ttsEdgeClient.initialized ? this.ttsEdgeClient : this.ttsWebClient;
+      this.ttsClient = this.ttsEdgeClient.initialized
+        ? this.ttsEdgeClient
+        : this.ttsNativeClient?.initialized
+          ? this.ttsNativeClient
+          : this.ttsWebClient;
+    }
+    if (this.ttsClient !== previousClient) {
+      await this.ttsClient.setRate(this.ttsRate);
     }
     this.setPrimaryLang(lang);
   }

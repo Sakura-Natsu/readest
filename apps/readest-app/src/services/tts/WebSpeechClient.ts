@@ -29,20 +29,25 @@ async function* speakWithMarks(
   setCurrentVoice: (voiceId: string) => void,
   setSpeakingLang: (lang: string) => void,
   dispatchSpeakMark: (mark: TTSMark) => void,
+  signal: AbortSignal,
 ) {
   const { marks } = parseSSMLMarks(ssml, primaryLang);
   const synth = window.speechSynthesis;
   const utterance = new SpeechSynthesisUtterance();
   for (const [i, mark] of marks.entries()) {
+    if (signal.aborted) return;
     const { language: voiceLang } = mark;
     dispatchSpeakMark(mark);
     utterance.text = getSpokenText(mark.text, voiceLang)?.text ?? mark.text;
     utterance.rate = getRate();
     utterance.pitch = getPitch();
     const voice = await getVoice(voiceLang);
+    if (signal.aborted) return;
     if (voice) {
-      utterance.voice = (await getRoleVoice(mark)) ?? voice;
-      setCurrentVoice(voice.voiceURI);
+      const roleVoice = await getRoleVoice(mark);
+      if (signal.aborted) return;
+      utterance.voice = roleVoice ?? voice;
+      setCurrentVoice(voice.voiceURI || voice.name);
     }
     if (voiceLang) {
       utterance.lang = voiceLang;
@@ -57,13 +62,31 @@ async function* speakWithMarks(
     } as TTSBoundaryEvent;
 
     const result = await new Promise<TTSBoundaryEvent>((resolve) => {
-      utterance.onend = () => resolve({ type: 'end', speaking: false });
+      let settled = false;
+      const finish = (event: TTSBoundaryEvent) => {
+        if (settled) return;
+        settled = true;
+        utterance.onend = null;
+        utterance.onerror = null;
+        signal.removeEventListener('abort', onAbort);
+        resolve(event);
+      };
+      const onAbort = () => {
+        synth.cancel();
+        finish({ type: 'error', speaking: false, error: 'Aborted' });
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      utterance.onend = () => finish({ type: 'end', speaking: false });
       utterance.onerror = (event) =>
-        resolve({
+        finish({
           type: 'error',
           speaking: false,
           error: event.error,
         });
+      signal.addEventListener('abort', onAbort, { once: true });
 
       synth.speak(utterance);
     });
@@ -185,6 +208,7 @@ export class WebSpeechClient implements TTSClient {
       (voiceId) => (this.#currentVoiceId = voiceId),
       (lang) => (this.#speakingLang = lang),
       (mark) => this.controller?.dispatchSpeakMark(mark),
+      signal,
     )) {
       if (signal.aborted) {
         console.log('TTS aborted');
@@ -202,6 +226,10 @@ export class WebSpeechClient implements TTSClient {
       } else if (ev.type === 'end') {
         yield { code: 'end', message: 'Speech finished' } as TTSMessageEvent;
       }
+    }
+    if (signal.aborted) {
+      console.log('TTS aborted');
+      yield { code: 'error', message: 'Aborted' } as TTSMessageEvent;
     }
   }
 
@@ -267,7 +295,7 @@ export class WebSpeechClient implements TTSClient {
     const filteredVoices = this.#voices
       .filter((voice) => isSameLang(voiceLang(voice), lang))
       .filter(isNotBlacklisted);
-    const availableVoiceIds = new Set(filteredVoices.map((voice) => voice.voiceURI));
+    const availableVoiceIds = new Set(filteredVoices.map((voice) => voice.voiceURI || voice.name));
     const seenIds = new Set<string>();
     const voices = filteredVoices
       // Keep compact voices as a fallback when no higher-quality variant is installed.
@@ -283,7 +311,7 @@ export class WebSpeechClient implements TTSClient {
       .map(
         (voice) =>
           ({
-            id: voice.voiceURI,
+            id: voice.voiceURI || voice.name,
             name: voice.name,
             lang: voiceLang(voice),
           }) as TTSVoice,
