@@ -306,4 +306,98 @@ describe('planGlosses vocabulary marks (#6613)', () => {
     });
     expect(occ).toEqual([{ start: 3, end: 6, word: '斟酌了', gloss: 'weighed' }]);
   });
+
+  it('prefers the longest overlapping Latin phrase at the same start offset', () => {
+    const occ = planGlosses(
+      'in the dark of night',
+      withLemma,
+      opts({
+        learning: [
+          ['in the', 'short'],
+          ['in the dark', 'medium'],
+          ['in the dark of night', 'long'],
+        ],
+      }),
+    );
+    expect(occ).toEqual([{ start: 0, end: 20, word: 'in the dark of night', gloss: 'long' }]);
+  });
+
+  it('falls back to a shorter Latin phrase when canRender rejects the longer one', () => {
+    const occ = planGlosses('in the dark of night', withLemma, {
+      ...opts({
+        learning: [
+          ['in the', 'short'],
+          ['in the dark', 'medium'],
+          ['in the dark of night', 'long'],
+        ],
+      }),
+      canRender: (_start, end) => end <= 11,
+    });
+    expect(occ).toEqual([{ start: 0, end: 11, word: 'in the dark', gloss: 'medium' }]);
+  });
+
+  it('falls back to a shorter Chinese phrase when canRender rejects the longer one', () => {
+    const cut = (t: string) => [...t];
+    const occ = planGlosses('他再三斟酌了一下', withLemma, {
+      ...opts({
+        learning: [
+          ['斟酌', 'consider'],
+          ['斟酌了', 'weighed'],
+          ['斟酌了一下', 'weighed briefly'],
+        ],
+      }),
+      sourceLang: 'zh',
+      cutZh: cut,
+      canRender: (start, end) => !(start === 3 && end === 8),
+    });
+    expect(occ).toEqual([{ start: 3, end: 6, word: '斟酌了', gloss: 'weighed' }]);
+  });
+
+  it('skips single-word Chinese keys before calling cutZh during phrase planning', () => {
+    const cut = vi.fn((t: string) => [...t]);
+    const occ = planGlosses('他斟酌了', withLemma, {
+      ...opts({
+        learning: [
+          ['他', 'he'],
+          ['了', 'done'],
+          ['斟酌了', 'weighed'],
+        ],
+      }),
+      sourceLang: 'zh',
+      cutZh: cut,
+    });
+    expect(occ.map((o) => [o.word, o.gloss])).toEqual([
+      ['他', 'he'],
+      ['斟酌了', 'weighed'],
+    ]);
+    // cutZh is called once for the text and once for the 3-char phrase, never for 1-char keys.
+    expect(cut).toHaveBeenCalledTimes(2);
+    expect(cut).not.toHaveBeenCalledWith('他');
+    expect(cut).not.toHaveBeenCalledWith('了');
+  });
+
+  it('handles a large vocabulary with many multi-word phrases over a full chapter efficiently', () => {
+    const learning: [string, string | undefined][] = [];
+    for (let i = 0; i < 3000; i++) {
+      learning.push([`word${i}`, `hint${i}`]);
+    }
+    for (let i = 0; i < 500; i++) {
+      learning.push([`phrase${i} alpha beta`, `p${i}`]);
+    }
+    learning.push(['matter is decreed', 'decided']);
+    learning.push(["captain's log", 'journal']);
+
+    const paragraph =
+      'The matter is decreed, and the Captain’s log records every detail across the silent sea. ';
+    const chapter = paragraph.repeat(400); // ~35KB chapter
+
+    const start = performance.now();
+    const occ = planGlosses(chapter, withLemma, opts({ learning }));
+    const elapsedMs = performance.now() - start;
+
+    expect(occ.filter((o) => o.gloss === 'decided')).toHaveLength(400);
+    expect(occ.filter((o) => o.gloss === 'journal')).toHaveLength(400);
+    // Single-pass trie scan should finish well under 500ms even on slow CI runners.
+    expect(elapsedMs).toBeLessThan(500);
+  });
 });

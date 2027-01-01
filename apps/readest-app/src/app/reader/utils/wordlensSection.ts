@@ -81,22 +81,69 @@ const refreshGen = new WeakMap<Document, number>();
 // it, or hints are dropped (laying warichu out again rebuilds its text without
 // them), and its first warichu is a new element when warichu is laid out again
 // for a new column width, which moves where its lines split words.
+interface DrawInputs {
+  bookLang: string | null | undefined;
+  hintLang: string;
+  level: ViewSettings['wordLensLevel'];
+  allowDownload: boolean | undefined;
+  learning: Map<string, string | undefined> | undefined;
+  mastered: Set<string> | undefined;
+}
+
 const drawnWith = new WeakMap<
   Document,
-  { inputs: string; index: GlossIndex | null; warichu: Element | null; text: string }
+  { inputs: DrawInputs; index: GlossIndex | null; warichu: Element | null; text: string }
 >();
 
 const sectionText = (doc: Document) => doc.body?.textContent ?? '';
 
-const drawInputs = (viewSettings: ViewSettings, ctx: RefreshContext) =>
-  JSON.stringify([
-    ctx.bookLang,
-    viewSettings.wordLensHintLang || ctx.appLang,
-    viewSettings.wordLensLevel,
-    ctx.allowDownload,
-    [...(ctx.vocabulary?.learning ?? [])],
-    [...(ctx.vocabulary?.mastered ?? [])],
-  ]);
+const snapshotDrawInputs = (viewSettings: ViewSettings, ctx: RefreshContext): DrawInputs => ({
+  bookLang: ctx.bookLang,
+  hintLang: viewSettings.wordLensHintLang || ctx.appLang,
+  level: viewSettings.wordLensLevel,
+  allowDownload: ctx.allowDownload,
+  learning: ctx.vocabulary?.learning.size ? new Map(ctx.vocabulary.learning) : undefined,
+  mastered: ctx.vocabulary?.mastered.size ? new Set(ctx.vocabulary.mastered) : undefined,
+});
+
+const sameLearning = (
+  a: Map<string, string | undefined> | undefined,
+  b: Map<string, string | undefined> | undefined,
+): boolean => {
+  if (a === b) return true;
+  const aSize = a?.size ?? 0;
+  const bSize = b?.size ?? 0;
+  if (aSize !== bSize) return false;
+  if (aSize === 0) return true;
+  for (const [key, val] of a!) {
+    if (b!.get(key) !== val || (val === undefined && !b!.has(key))) return false;
+  }
+  return true;
+};
+
+const sameMastered = (a: Set<string> | undefined, b: Set<string> | undefined): boolean => {
+  if (a === b) return true;
+  const aSize = a?.size ?? 0;
+  const bSize = b?.size ?? 0;
+  if (aSize !== bSize) return false;
+  if (aSize === 0) return true;
+  for (const key of a!) {
+    if (!b!.has(key)) return false;
+  }
+  return true;
+};
+
+const sameDrawInputs = (
+  drawn: DrawInputs,
+  viewSettings: ViewSettings,
+  ctx: RefreshContext,
+): boolean =>
+  (drawn.bookLang ?? null) === (ctx.bookLang ?? null) &&
+  drawn.hintLang === (viewSettings.wordLensHintLang || ctx.appLang) &&
+  drawn.level === viewSettings.wordLensLevel &&
+  drawn.allowDownload === ctx.allowDownload &&
+  sameLearning(drawn.learning, ctx.vocabulary?.learning) &&
+  sameMastered(drawn.mastered, ctx.vocabulary?.mastered);
 
 /** Re-render glosses for one section doc. Clears first, then injects if enabled. */
 export const refreshSectionGlosses = async (
@@ -128,7 +175,12 @@ export const refreshSectionGlosses = async (
         allowDownload: ctx.allowDownload,
       });
     const drawn = drawnWith.get(doc);
-    if (viewSettings.wordLensEnabled && source && drawn?.inputs === drawInputs(viewSettings, ctx)) {
+    if (
+      viewSettings.wordLensEnabled &&
+      source &&
+      drawn &&
+      sameDrawInputs(drawn.inputs, viewSettings, ctx)
+    ) {
       // The pack can change while the settings don't: a download that failed
       // succeeds, a pack is downloaded in another window or deleted here. The
       // text is compared after the pack loads, which may take a while.
@@ -192,7 +244,7 @@ export const refreshSectionGlosses = async (
         ctx.onGlossesChanged?.();
       }
       drawnWith.set(doc, {
-        inputs: drawInputs(viewSettings, ctx),
+        inputs: snapshotDrawInputs(viewSettings, ctx),
         index,
         warichu: doc.querySelector('.warichu-head'),
         text: sectionText(doc),

@@ -403,6 +403,74 @@ describe('refreshSectionGlosses redraws only what changed (#8295)', () => {
     await Promise.resolve();
     expect(hintsIn(doc)).toEqual(['尼莫']);
   });
+
+  it('skips redraw when fresh vocabulary collections have the same entries in a different order', async () => {
+    mockedLoad.mockResolvedValue(enZh);
+    const doc = section();
+    await refresh(doc, viewSettings(), {
+      vocabulary: {
+        learning: new Map([
+          ['nemo', '尼莫'],
+          ['captain', '船长'],
+        ]),
+        mastered: new Set(['alpha', 'beta']),
+      },
+    });
+    const drawn = [...doc.querySelectorAll('ruby.wl-gloss')];
+    expect(drawn).toHaveLength(3);
+
+    await refresh(doc, viewSettings(), {
+      vocabulary: {
+        learning: new Map([
+          ['captain', '船长'],
+          ['nemo', '尼莫'],
+        ]),
+        mastered: new Set(['beta', 'alpha']),
+      },
+    });
+    expect(drawn.map((ruby) => ruby.isConnected)).toEqual([true, true, true]);
+  });
+
+  it('redraws when a learning hint changes or an undefined-hint key is replaced', async () => {
+    mockedLoad.mockResolvedValue(enZh);
+    const doc = section();
+    await refresh(doc, viewSettings(), {
+      vocabulary: { learning: new Map([['nemo', '尼莫']]), mastered: new Set<string>() },
+    });
+    expect(hintsIn(doc)).toEqual(['尼莫', '笑']);
+
+    await refresh(doc, viewSettings(), {
+      vocabulary: { learning: new Map([['nemo', '尼莫船长']]), mastered: new Set<string>() },
+    });
+    expect(hintsIn(doc)).toEqual(['尼莫船长', '笑']);
+
+    await refresh(doc, viewSettings(), {
+      vocabulary: { learning: new Map([['smiled', undefined]]), mastered: new Set<string>() },
+    });
+    const beforeSwap = [...doc.querySelectorAll('ruby.wl-gloss')];
+    expect(hintsIn(doc)).toEqual(['笑']);
+
+    await refresh(doc, viewSettings(), {
+      vocabulary: { learning: new Map([['nemo', undefined]]), mastered: new Set<string>() },
+    });
+    expect(beforeSwap[0]!.isConnected).toBe(false);
+    expect(hintsIn(doc)).toEqual(['笑']);
+  });
+
+  it('redraws when the caller mutates a previously passed vocabulary collection in place', async () => {
+    mockedLoad.mockResolvedValue(enZh);
+    const doc = section();
+    const vocabulary = {
+      learning: new Map<string, string | undefined>([['nemo', '尼莫']]),
+      mastered: new Set<string>(),
+    };
+    await refresh(doc, viewSettings(), { vocabulary });
+    expect(hintsIn(doc)).toEqual(['尼莫', '笑']);
+
+    vocabulary.mastered.add('smiled');
+    await refresh(doc, viewSettings(), { vocabulary });
+    expect(hintsIn(doc)).toEqual(['尼莫']);
+  });
 });
 
 describe('whenSelectionClears', () => {

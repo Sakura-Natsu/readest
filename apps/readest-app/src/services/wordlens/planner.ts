@@ -89,7 +89,208 @@ const learningGloss = (
   return saved ? capForDisplay(saved) : cleanGloss(entry?.gloss ?? '', opts.monolingual);
 };
 
-const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const normalizeLatinToken = (word: string): string => word.replace(/[’‘]/g, "'").toLowerCase();
+
+const isWhitespaceCode = (code: number): boolean =>
+  code === 32 || code === 10 || code === 13 || code === 9;
+
+const isWhitespaceAt = (text: string, index: number): boolean =>
+  isWhitespaceCode(text.charCodeAt(index)) || /\s/.test(text[index]!);
+
+const isWhitespaceGap = (text: string, start: number, end: number): boolean => {
+  if (start >= end) return false;
+  for (let i = start; i < end; i++) {
+    if (!isWhitespaceAt(text, i)) return false;
+  }
+  return true;
+};
+
+// A token keeps a trailing apostrophe or hyphen (`'ice cream'` → `cream'`);
+// the phrase may end before it, as before a closing quote.
+const strippedTokenLength = (word: string): number => {
+  let end = word.length;
+  while (end > 0) {
+    const c = word.charCodeAt(end - 1);
+    if (c === 0x2019 || c === 0x27 || c === 0x2d) end--;
+    else break;
+  }
+  return end;
+};
+
+interface PhraseTrieNode {
+  children: Map<string, PhraseTrieNode>;
+  gloss?: string;
+}
+
+const createTrieNode = (): PhraseTrieNode => ({ children: new Map() });
+
+const planLatinPhrases = (
+  text: string,
+  tokens: Token[],
+  learning: Map<string, string | undefined>,
+  source: GlossSource,
+  opts: PlanOptions,
+): GlossOccurrence[] => {
+  const root = createTrieNode();
+  for (const [key, hint] of learning) {
+    const trimmed = key.trim();
+    if (!/\s/.test(trimmed)) continue;
+    const keyTokens = tokenizeLatin(trimmed);
+    if (keyTokens.length < 2) continue;
+    let onlyWhitespaceBetween = true;
+    for (let k = 1; k < keyTokens.length; k++) {
+      if (!isWhitespaceGap(trimmed, keyTokens[k - 1]!.end, keyTokens[k]!.start)) {
+        onlyWhitespaceBetween = false;
+        break;
+      }
+    }
+    if (!onlyWhitespaceBetween) continue;
+    const gloss = learningGloss(hint, source.lookup(key), opts);
+    if (!gloss) continue;
+    let node = root;
+    for (const kt of keyTokens) {
+      const norm = normalizeLatinToken(kt.word);
+      let next = node.children.get(norm);
+      if (!next) {
+        next = createTrieNode();
+        node.children.set(norm, next);
+      }
+      node = next;
+    }
+    if (node.gloss === undefined) node.gloss = gloss;
+  }
+  if (!root.children.size) return [];
+
+  const found: GlossOccurrence[] = [];
+  let lastEnd = -1;
+  const candidates: { end: number; gloss: string }[] = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const first = tokens[i]!;
+    if (first.start < lastEnd) continue;
+    let node = root.children.get(normalizeLatinToken(first.word));
+    if (!node) continue;
+
+    candidates.length = 0;
+    for (let j = i + 1; j < tokens.length; j++) {
+      const prev = tokens[j - 1]!;
+      const curr = tokens[j]!;
+      if (!isWhitespaceGap(text, prev.end, curr.start)) break;
+
+      const strippedLen = strippedTokenLength(curr.word);
+      if (strippedLen < curr.word.length) {
+        const strippedNode = node.children.get(
+          normalizeLatinToken(curr.word.slice(0, strippedLen)),
+        );
+        if (strippedNode?.gloss) {
+          candidates.push({ end: curr.start + strippedLen, gloss: strippedNode.gloss });
+        }
+      }
+
+      const nextNode = node.children.get(normalizeLatinToken(curr.word));
+      if (!nextNode) break;
+      if (nextNode.gloss) {
+        candidates.push({ end: curr.end, gloss: nextNode.gloss });
+      }
+      node = nextNode;
+    }
+
+    for (let c = candidates.length - 1; c >= 0; c--) {
+      const cand = candidates[c]!;
+      if (!opts.canRender || opts.canRender(first.start, cand.end)) {
+        found.push({
+          start: first.start,
+          end: cand.end,
+          word: text.slice(first.start, cand.end),
+          gloss: cand.gloss,
+        });
+        lastEnd = cand.end;
+        break;
+      }
+    }
+  }
+  return found;
+};
+
+const normalizeZhChar = (ch: string): string => (ch === '’' || ch === '‘' ? "'" : ch.toLowerCase());
+
+const planChinesePhrases = (
+  text: string,
+  learning: Map<string, string | undefined>,
+  source: GlossSource,
+  opts: PlanOptions,
+): GlossOccurrence[] => {
+  if (!opts.cutZh) return [];
+  const root = createTrieNode();
+  for (const [key, hint] of learning) {
+    const trimmed = key.trim();
+    if (trimmed.length < 2) continue;
+    if (tokenizeChinese(trimmed, opts.cutZh).length < 2) continue;
+    const gloss = learningGloss(hint, source.lookup(key), opts);
+    if (!gloss) continue;
+    const normalized = trimmed.replace(/\s+/g, ' ');
+    let node = root;
+    for (let k = 0; k < normalized.length; k++) {
+      const ch = normalizeZhChar(normalized[k]!);
+      let next = node.children.get(ch);
+      if (!next) {
+        next = createTrieNode();
+        node.children.set(ch, next);
+      }
+      node = next;
+    }
+    if (node.gloss === undefined) node.gloss = gloss;
+  }
+  if (!root.children.size) return [];
+
+  const found: GlossOccurrence[] = [];
+  const candidates: { end: number; gloss: string }[] = [];
+  let pos = 0;
+
+  while (pos < text.length) {
+    let node = root.children.get(normalizeZhChar(text[pos]!));
+    if (!node) {
+      pos += text.codePointAt(pos)! > 0xffff ? 2 : 1;
+      continue;
+    }
+
+    candidates.length = 0;
+    let j = pos + 1;
+    while (j < text.length && node.children.size > 0) {
+      if (isWhitespaceAt(text, j)) {
+        const spaceNode = node.children.get(' ');
+        if (!spaceNode) break;
+        while (j < text.length && isWhitespaceAt(text, j)) j++;
+        node = spaceNode;
+      } else {
+        const nextNode = node.children.get(normalizeZhChar(text[j]!));
+        if (!nextNode) break;
+        j++;
+        node = nextNode;
+      }
+      if (node.gloss) {
+        candidates.push({ end: j, gloss: node.gloss });
+      }
+    }
+
+    let acceptedEnd = -1;
+    for (let c = candidates.length - 1; c >= 0; c--) {
+      const cand = candidates[c]!;
+      if (!opts.canRender || opts.canRender(pos, cand.end)) {
+        found.push({
+          start: pos,
+          end: cand.end,
+          word: text.slice(pos, cand.end),
+          gloss: cand.gloss,
+        });
+        acceptedEnd = cand.end;
+        break;
+      }
+    }
+    pos = acceptedEnd !== -1 ? acceptedEnd : pos + (text.codePointAt(pos)! > 0xffff ? 2 : 1);
+  }
+  return found;
+};
 
 // Learning entries of two or more words ("matter is decreed") never match a
 // single token, so find them in the text itself (#7325): any whitespace between
@@ -100,44 +301,13 @@ const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const planPhrases = (
   text: string,
   tokens: Token[],
-  marks: VocabularyMarks,
+  learning: Map<string, string | undefined>,
   source: GlossSource,
   opts: PlanOptions,
-): GlossOccurrence[] => {
-  const found: GlossOccurrence[] = [];
-  const aligned = opts.sourceLang !== 'zh';
-  const starts = new Set(tokens.map((t) => t.start));
-  // A token keeps a trailing apostrophe or hyphen (`'ice cream'` → `cream'`);
-  // the phrase may end before it, as before a closing quote.
-  const ends = new Set(
-    tokens.flatMap((t) => [t.end, t.start + t.word.replace(/[’'-]+$/, '').length]),
-  );
-  for (const [key, hint] of marks.learning) {
-    if (tokenize(key, opts).length < 2) continue;
-    const gloss = learningGloss(hint, source.lookup(key), opts);
-    if (!gloss) continue;
-    const words = key.trim().split(/\s+/).map(escapeRegExp);
-    const re = new RegExp(words.join('\\s+').replace(/'/g, "['’‘]"), 'giu');
-    for (let m = re.exec(text); m; m = re.exec(text)) {
-      const start = m.index;
-      const end = start + m[0].length;
-      const ok =
-        (!aligned || (starts.has(start) && ends.has(end))) &&
-        (!opts.canRender || opts.canRender(start, end));
-      if (ok) found.push({ start, end, word: m[0], gloss });
-      // A rejected match may hide an overlapping one: retry one code point on.
-      // Mid-surrogate, a `u` regex rewinds to the same match and never ends.
-      else re.lastIndex = start + (text.codePointAt(start)! > 0xffff ? 2 : 1);
-    }
-  }
-  found.sort((a, b) => a.start - b.start || b.end - a.end);
-  let lastEnd = -1;
-  return found.filter((o) => {
-    if (o.start < lastEnd) return false;
-    lastEnd = o.end;
-    return true;
-  });
-};
+): GlossOccurrence[] =>
+  opts.sourceLang === 'zh'
+    ? planChinesePhrases(text, learning, source, opts)
+    : planLatinPhrases(text, tokens, learning, source, opts);
 
 export const planGlosses = (
   text: string,
@@ -153,7 +323,9 @@ export const planGlosses = (
     vocabulary && (vocabulary.learning.size || vocabulary.mastered.size)
       ? expandMarks(vocabulary, source)
       : undefined;
-  const phrases = marks?.learning.size ? planPhrases(text, tokens, marks, source, opts) : [];
+  const phrases = vocabulary?.learning.size
+    ? planPhrases(text, tokens, vocabulary.learning, source, opts)
+    : [];
   const occurrences: GlossOccurrence[] = [];
   let p = 0;
   for (const t of tokens) {
