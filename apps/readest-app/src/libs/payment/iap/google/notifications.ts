@@ -166,8 +166,18 @@ async function handleSubscriptionNotification(
   return { handled: true, status, notificationType };
 }
 
+interface GooglePaymentRow {
+  user_id: string;
+  product_id?: string | null;
+  google_order_id?: string | null;
+}
+
+const isVoidedOrInactiveStatus = (status: IAPStatus | undefined): boolean =>
+  status === 'revoked' || status === 'cancelled' || status === 'expired';
+
 async function handleVoidedPurchase(
   notification: VoidedPurchaseNotification,
+  packageName: string | undefined,
 ): Promise<GoogleNotificationResult> {
   const { purchaseToken, productType } = notification;
   const supabase = createSupabaseAdminClient();
@@ -184,27 +194,66 @@ async function handleVoidedPurchase(
     }
 
     const subRow = row as GoogleSubscriptionRow;
+    const pkg = packageName || subRow.package_name;
+    const verificationResult = await getGoogleIAPVerifier().verifyPurchase({
+      orderId: subRow.order_id,
+      purchaseToken,
+      productId: subRow.product_id,
+      packageName: pkg,
+    });
+
+    if (!verificationResult.success) {
+      throw new Error(
+        `Google re-verification failed for voided subscription: ${verificationResult.error}`,
+      );
+    }
+
+    if (!isVoidedOrInactiveStatus(verificationResult.status)) {
+      return {
+        handled: false,
+        reason: 'purchase_still_active',
+        status: verificationResult.status,
+      };
+    }
+
     await createOrUpdateSubscription(
       subRow.user_id,
-      buildFallbackPurchase(
-        subRow,
-        purchaseToken,
-        subRow.product_id,
-        subRow.package_name,
-        'revoked',
-      ),
+      buildFallbackPurchase(subRow, purchaseToken, subRow.product_id, pkg, 'revoked'),
     );
     return { handled: true, status: 'revoked' };
   }
 
-  const { data: paymentRow } = await supabase
+  const { data: row } = await supabase
     .from('payments')
-    .select('user_id')
+    .select('user_id, product_id, google_order_id')
     .eq('google_purchase_token', purchaseToken)
     .single();
 
-  if (!paymentRow?.user_id) {
+  if (!row?.user_id) {
     return { handled: false, reason: 'payment_not_found' };
+  }
+
+  const paymentRow = row as GooglePaymentRow;
+  const pkg = packageName || process.env['GOOGLE_IAP_PACKAGE_NAME'] || '';
+  const verificationResult = await getGoogleIAPVerifier().verifyPurchase({
+    orderId: notification.orderId || paymentRow.google_order_id || '',
+    purchaseToken,
+    productId: paymentRow.product_id || '',
+    packageName: pkg,
+  });
+
+  if (!verificationResult.success) {
+    throw new Error(
+      `Google re-verification failed for voided payment: ${verificationResult.error}`,
+    );
+  }
+
+  if (!isVoidedOrInactiveStatus(verificationResult.status)) {
+    return {
+      handled: false,
+      reason: 'purchase_still_active',
+      status: verificationResult.status,
+    };
   }
 
   await markPaymentRefunded(paymentRow.user_id, 'google_purchase_token', purchaseToken);
@@ -227,7 +276,7 @@ export async function handleGoogleNotification(
   }
 
   if (notification.voidedPurchaseNotification) {
-    return handleVoidedPurchase(notification.voidedPurchaseNotification);
+    return handleVoidedPurchase(notification.voidedPurchaseNotification, notification.packageName);
   }
 
   if (notification.subscriptionNotification) {
