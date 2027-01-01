@@ -12,7 +12,7 @@ import type { WebAudioPlayerEvent } from '@/services/tts/WebAudioPlayer';
 
 describe('NativeAudioPlayer', () => {
   let playoutEvents: ((payload: unknown) => void) | null;
-  let controlCalls: Array<{ action: string; rate?: number }>;
+  let controlCalls: Array<{ action: string; rate?: number; sessionToken?: number }>;
   let enqueueCalls: Array<{ session: number; index: number; gapMs: number }>;
 
   beforeEach(() => {
@@ -31,7 +31,7 @@ describe('NativeAudioPlayer', () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
       const payload = (args as { payload?: Record<string, unknown> })?.payload ?? {};
       if (cmd === 'plugin:native-tts|playout_control') {
-        controlCalls.push(payload as { action: string; rate?: number });
+        controlCalls.push(payload as { action: string; rate?: number; sessionToken?: number });
         if (payload['action'] === 'start-session') return { session: 7 } as unknown;
         return { session: null } as unknown;
       }
@@ -40,7 +40,13 @@ describe('NativeAudioPlayer', () => {
         return { durationMs: 2500 } as unknown;
       }
       if (cmd === 'plugin:native-tts|playout_position') {
-        return { session: 7, index: 0, positionMs: 1000, playing: true } as unknown;
+        return {
+          session: 7,
+          sessionToken: 1,
+          index: 0,
+          positionMs: 1000,
+          playing: true,
+        } as unknown;
       }
       return undefined as unknown;
     });
@@ -59,7 +65,7 @@ describe('NativeAudioPlayer', () => {
   test('session start, enqueue, and chunk-start event round trip', async () => {
     const events: WebAudioPlayerEvent[] = [];
     const { player, generation } = await startedPlayer(events);
-    expect(controlCalls[0]).toEqual({ action: 'start-session' });
+    expect(controlCalls[0]).toEqual({ action: 'start-session', sessionToken: generation });
 
     const durationSec = await player.scheduleRawChunk(generation, 0, new ArrayBuffer(8), {
       gapSec: 0.15,
@@ -69,7 +75,7 @@ describe('NativeAudioPlayer', () => {
     expect(enqueueCalls[0]!.index).toBe(0);
     expect(enqueueCalls[0]!.gapMs).toBeCloseTo(150);
 
-    playoutEvents!({ type: 'chunk-start', session: 7, index: 0 });
+    playoutEvents!({ type: 'chunk-start', session: 7, sessionToken: generation, index: 0 });
     expect(events).toEqual([{ type: 'chunk-start', chunkIndex: 0 }]);
     // The media clock now reports the playing chunk.
     expect(player.getPlaybackPosition(generation)?.chunkIndex).toBe(0);
@@ -82,7 +88,7 @@ describe('NativeAudioPlayer', () => {
     // back to the first.
     let now = 1000;
     vi.spyOn(performance, 'now').mockImplementation(() => now);
-    const position = { session: 7, index: 0, positionMs: 0, playing: false };
+    const position = { session: 7, sessionToken: 1, index: 0, positionMs: 0, playing: false };
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === 'plugin:native-tts|playout_control') return { session: 7 } as unknown;
       if (cmd === 'plugin:native-tts|playout_position') return position as unknown;
@@ -92,7 +98,7 @@ describe('NativeAudioPlayer', () => {
     const { player, generation } = await startedPlayer(events);
     vi.mocked(invoke).mockClear();
 
-    playoutEvents!({ type: 'chunk-start', session: 7, index: 0 });
+    playoutEvents!({ type: 'chunk-start', session: 7, sessionToken: generation, index: 0 });
     expect(invoke).toHaveBeenCalledWith('plugin:native-tts|playout_position');
     await Promise.resolve();
     now += 400;
@@ -104,16 +110,54 @@ describe('NativeAudioPlayer', () => {
   test('events from a stale native session are ignored', async () => {
     const events: WebAudioPlayerEvent[] = [];
     const { player, generation } = await startedPlayer(events);
-    playoutEvents!({ type: 'chunk-start', session: 6, index: 3 });
+    playoutEvents!({ type: 'chunk-start', session: 6, sessionToken: generation, index: 3 });
     expect(events).toEqual([]);
     expect(player.getPlaybackPosition(generation)).toBeNull();
     await player.shutdown();
   });
 
+  test('trailing events arriving before start-session resolves are rejected by sessionToken', async () => {
+    let resolveStart!: (res: { session: number }) => void;
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      const payload = (args as { payload?: Record<string, unknown> })?.payload ?? {};
+      if (cmd === 'plugin:native-tts|playout_control') {
+        controlCalls.push(payload as { action: string; rate?: number; sessionToken?: number });
+        if (payload['action'] === 'start-session') {
+          return new Promise((resolve) => {
+            resolveStart = resolve;
+          });
+        }
+        return { session: null } as unknown;
+      }
+      return undefined as unknown;
+    });
+
+    const events: WebAudioPlayerEvent[] = [];
+    const player = new NativeAudioPlayer();
+    await player.ensureContext();
+    const generation = player.startSession((event) => events.push(event));
+
+    // start-session has not resolved yet (resolvedNativeSession is still null).
+    // Trailing events from an older generation or without a token must be ignored.
+    playoutEvents!({ type: 'chunk-start', session: 6, sessionToken: generation - 1, index: 2 });
+    playoutEvents!({ type: 'session-end', session: 6, sessionToken: generation - 1 });
+    playoutEvents!({ type: 'session-end', session: 6 });
+    expect(events).toEqual([]);
+    expect(player.getPlaybackPosition(generation)).toBeNull();
+
+    // Events matching the active generation token are accepted even before resolve.
+    playoutEvents!({ type: 'chunk-start', session: 7, sessionToken: generation, index: 0 });
+    expect(events).toEqual([{ type: 'chunk-start', chunkIndex: 0 }]);
+
+    resolveStart({ session: 7 });
+    await Promise.resolve();
+    await player.shutdown();
+  });
+
   test('session-end maps to the WebAudioPlayer event shape', async () => {
     const events: WebAudioPlayerEvent[] = [];
-    const { player } = await startedPlayer(events);
-    playoutEvents!({ type: 'session-end', session: 7 });
+    const { player, generation } = await startedPlayer(events);
+    playoutEvents!({ type: 'session-end', session: 7, sessionToken: generation });
     expect(events).toEqual([{ type: 'session-end' }]);
     await player.shutdown();
   });
@@ -145,7 +189,7 @@ describe('NativeAudioPlayer', () => {
     });
     await new Promise((r) => setTimeout(r, 0));
     expect(ready).toBeNull();
-    playoutEvents!({ type: 'chunk-start', session: 7, index: 0 });
+    playoutEvents!({ type: 'chunk-start', session: 7, sessionToken: generation, index: 0 });
     await new Promise((r) => setTimeout(r, 0));
     expect(ready).toBe(true);
     await player.shutdown();
@@ -193,7 +237,7 @@ describe('NativeAudioPlayer', () => {
     });
     const events: WebAudioPlayerEvent[] = [];
     const { player, generation } = await startedPlayer(events);
-    playoutEvents!({ type: 'chunk-start', session: 7, index: 0 });
+    playoutEvents!({ type: 'chunk-start', session: 7, sessionToken: generation, index: 0 });
     await Promise.resolve();
     await Promise.resolve();
 
@@ -220,5 +264,112 @@ describe('NativeAudioPlayer', () => {
     await player.setRate(1.5);
     expect(controlCalls.some((c) => c.action === 'set-rate' && c.rate === 1.5)).toBe(true);
     await player.shutdown();
+  });
+
+  test('stops polling while paused and resumes 250 ms polling on resumeContext', async () => {
+    vi.useFakeTimers();
+    try {
+      const events: WebAudioPlayerEvent[] = [];
+      const { player } = await startedPlayer(events);
+      vi.mocked(invoke).mockClear();
+
+      await vi.advanceTimersByTimeAsync(250);
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === 'plugin:native-tts|playout_position'),
+      ).toHaveLength(1);
+
+      vi.mocked(invoke).mockClear();
+      await player.pauseContext();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === 'plugin:native-tts|playout_position'),
+      ).toHaveLength(0);
+
+      vi.mocked(invoke).mockClear();
+      await player.resumeContext();
+      // Immediate sync on resume + periodic 250 ms poll.
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === 'plugin:native-tts|playout_position'),
+      ).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === 'plugin:native-tts|playout_position'),
+      ).toHaveLength(2);
+
+      await player.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('stops polling when document is hidden and syncs immediately when visible again', async () => {
+    vi.useFakeTimers();
+    const listeners = new Set<() => void>();
+    const fakeDocument = {
+      visibilityState: 'visible' as DocumentVisibilityState,
+      addEventListener: vi.fn((type: string, cb: () => void) => {
+        if (type === 'visibilitychange') listeners.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: () => void) => {
+        if (type === 'visibilitychange') listeners.delete(cb);
+      }),
+    };
+    vi.stubGlobal('document', fakeDocument);
+    try {
+      const events: WebAudioPlayerEvent[] = [];
+      const { player } = await startedPlayer(events);
+      vi.mocked(invoke).mockClear();
+
+      fakeDocument.visibilityState = 'hidden';
+      for (const cb of listeners) cb();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === 'plugin:native-tts|playout_position'),
+      ).toHaveLength(0);
+
+      fakeDocument.visibilityState = 'visible';
+      for (const cb of listeners) cb();
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === 'plugin:native-tts|playout_position'),
+      ).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === 'plugin:native-tts|playout_position'),
+      ).toHaveLength(2);
+
+      // While paused, returning to visible must not poll.
+      await player.pauseContext();
+      vi.mocked(invoke).mockClear();
+      fakeDocument.visibilityState = 'hidden';
+      for (const cb of listeners) cb();
+      fakeDocument.visibilityState = 'visible';
+      for (const cb of listeners) cb();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => cmd === 'plugin:native-tts|playout_position'),
+      ).toHaveLength(0);
+
+      await player.shutdown();
+      expect(listeners.size).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 });

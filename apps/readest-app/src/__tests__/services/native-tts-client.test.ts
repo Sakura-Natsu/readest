@@ -259,6 +259,95 @@ describe('NativeTTSClient event delivery', () => {
       await speaking;
     }
   });
+
+  test('awaits utterance completion and abort without 100 ms polling timers', async () => {
+    vi.useFakeTimers();
+    let onEvent!: (event: TTSMessageEvent & { utteranceId: string }) => void;
+    vi.mocked(addPluginListener).mockImplementationOnce(async (_plugin, _event, callback) => {
+      onEvent = callback;
+      return listener;
+    });
+    let nextId = 0;
+    let onSpeakStarted: (() => void) | null = null;
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === 'plugin:native-tts|init') return { success: true };
+      if (command === 'plugin:native-tts|speak') {
+        const utteranceId = String(++nextId);
+        onSpeakStarted?.();
+        return { utteranceId };
+      }
+      return undefined;
+    });
+    const client = new NativeTTSClient();
+    vi.spyOn(client, 'getVoiceIdFromLang').mockResolvedValue('voice');
+    await client.init();
+
+    const waitForSpeak = () =>
+      new Promise<void>((resolve) => {
+        onSpeakStarted = resolve;
+      });
+
+    // 1. Normal utterance completion with zero pending timers while waiting.
+    const events: TTSMessageEvent[] = [];
+    const speak1 = waitForSpeak();
+    const done = (async () => {
+      for await (const event of client.speakMark(
+        { name: 'sentence-1', text: 'Hello.', language: 'en', offset: 0 },
+        false,
+        new AbortController().signal,
+      )) {
+        events.push(event);
+      }
+    })();
+    await speak1;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(vi.getTimerCount()).toBe(0);
+    onEvent({ utteranceId: '1', code: 'boundary' });
+    onEvent({ utteranceId: '1', code: 'end' });
+    await done;
+    expect(events.map((e) => e.code)).toEqual(['boundary', 'end']);
+
+    // 2. AbortSignal cancellation with zero pending timers before abort.
+    const abort = new AbortController();
+    const abortedEvents: TTSMessageEvent[] = [];
+    const speak2 = waitForSpeak();
+    const cancelled = (async () => {
+      for await (const event of client.speakMark(
+        { name: 'sentence-2', text: 'World.', language: 'en', offset: 0 },
+        false,
+        abort.signal,
+      )) {
+        abortedEvents.push(event);
+      }
+    })();
+    await speak2;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(vi.getTimerCount()).toBe(0);
+    abort.abort();
+    await cancelled;
+    expect(abortedEvents).toEqual([{ code: 'error', message: 'Aborted' }]);
+    await vi.advanceTimersByTimeAsync(1500);
+
+    // 3. Direct stop() resolves an awaiting speakMark cleanly.
+    const speak3 = waitForSpeak();
+    const stopped = (async () => {
+      for await (const _event of client.speakMark(
+        { name: 'sentence-3', text: 'Stop.', language: 'en', offset: 0 },
+        false,
+        new AbortController().signal,
+      )) {
+        // drain
+      }
+    })();
+    await speak3;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(vi.getTimerCount()).toBe(0);
+    await client.stop();
+    await stopped;
+  });
 });
 
 describe('NativeTTSClient.stop', () => {

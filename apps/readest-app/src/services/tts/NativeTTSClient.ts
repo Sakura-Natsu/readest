@@ -89,6 +89,7 @@ export class NativeTTSClient implements TTSClient {
             utteranceData.finished = true;
             if (utteranceData.resolver) {
               utteranceData.resolver({ value: undefined, done: true });
+              utteranceData.resolver = null;
             }
           } else if (utteranceData.resolver) {
             utteranceData.resolver({ value: ttsEvent, done: false });
@@ -202,10 +203,7 @@ export class NativeTTSClient implements TTSClient {
               utteranceData.resolver = (res) =>
                 resolve(res.value?.code === 'error' ? res.value : undefined);
             });
-            const timeoutPromise = new Promise<null>((resolve) =>
-              setTimeout(() => resolve(null), 100),
-            );
-            const result = await Promise.race([eventPromise, timeoutPromise]);
+            const result = await eventPromise;
             if (result) yield result;
           }
 
@@ -283,6 +281,13 @@ export class NativeTTSClient implements TTSClient {
       ]);
     } catch (error) {
       console.warn('Native TTS stop failed:', error);
+    }
+    for (const utteranceData of this.#activeUtterances.values()) {
+      utteranceData.finished = true;
+      if (utteranceData.resolver) {
+        utteranceData.resolver({ value: undefined, done: true });
+        utteranceData.resolver = null;
+      }
     }
     this.#activeUtterances.clear();
   }

@@ -104,6 +104,9 @@ struct PlayoutControlArgs: Decodable {
   // 'set-next': the files to play next. 'set-self-signed-streams': the URL
   // prefixes whose streams may present a self-signed certificate.
   let paths: [String]?
+  // Optional client-generated correlation token passed on 'start-session' and
+  // echoed in playout events and position responses.
+  let sessionToken: Int?
 }
 
 // Serves bytes [start, end) of a local file to AVPlayer as if they were the
@@ -471,6 +474,7 @@ struct PlayoutControlResponse: Encodable {
 
 struct PlayoutPositionResponse: Encodable {
   let session: Int
+  let sessionToken: Int?
   let index: Int
   let positionMs: Double
   let playing: Bool
@@ -1575,6 +1579,7 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
   private let playoutAnalysisQueue = DispatchQueue(label: "com.bilingify.readest.tts.playout")
 
   private var playoutSession = 0
+  private var playoutSessionToken: Int?
   private var playoutQueue: [PlayoutItem] = []
   private var playoutPlayer: AVPlayer?
   private var playoutCurrentIndex = -1
@@ -1621,6 +1626,7 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
         case "start-session":
           self.abortPlayout()
           self.playoutSession += 1
+          self.playoutSessionToken = args.sessionToken
           self.playoutPlaying = true
           invoke.resolve(PlayoutControlResponse(session: self.playoutSession))
         case "end-session":
@@ -2015,6 +2021,7 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
       invoke.resolve(
         PlayoutPositionResponse(
           session: self.playoutSession,
+          sessionToken: self.playoutSessionToken,
           index: self.playoutCurrentIndex,
           positionMs: seconds.isFinite ? seconds * 1000.0 : 0,
           // Not `rate != 0`: the rate is set while a new item is still
@@ -2143,8 +2150,26 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     playoutLoadedPath = nil
     playoutItemEndObserver = NotificationCenter.default.addObserver(
       forName: .AVPlayerItemDidPlayToEndTime, object: playerItem, queue: .main
-    ) { [weak self] _ in
-      self?.playoutItemEnded(item)
+    ) { [weak self, weak playerItem] _ in
+      guard let self = self, self.playoutPlayer?.currentItem === playerItem else { return }
+      self.playoutItemEnded(item)
+    }
+    playoutItemFailedObserver = NotificationCenter.default.addObserver(
+      forName: .AVPlayerItemFailedToPlayToEndTime, object: playerItem, queue: .main
+    ) { [weak self, weak playerItem] _ in
+      guard let self = self, let playerItem = playerItem,
+        self.playoutPlayer?.currentItem === playerItem
+      else { return }
+      self.playoutItemFailed(item, playerItem: playerItem)
+    }
+    playoutItemStatusObserver = playerItem.observe(\.status, options: [.new]) {
+      [weak self] observedItem, _ in
+      let silent = observedItem.status == .readyToPlay && UndecodableAudio.isIn(observedItem)
+      guard silent || observedItem.status == .failed else { return }
+      DispatchQueue.main.async {
+        guard let self = self, self.playoutPlayer?.currentItem === observedItem else { return }
+        self.playoutItemFailed(item, playerItem: observedItem)
+      }
     }
     playoutPlayer?.replaceCurrentItem(with: playerItem)
     if playoutPlaying {
@@ -2152,6 +2177,25 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
       playoutStarted = true
     }
     emitPlayoutEvent("chunk-start", index: item.index)
+  }
+
+  private func playoutItemFailed(_ item: PlayoutItem, playerItem: AVPlayerItem) {
+    guard playoutPlayer?.currentItem === playerItem else { return }
+    if let observer = playoutItemEndObserver {
+      NotificationCenter.default.removeObserver(observer)
+      playoutItemEndObserver = nil
+    }
+    clearContinuousObservers()
+    playoutPlayer?.replaceCurrentItem(with: nil)
+    if item.owned {
+      try? FileManager.default.removeItem(at: item.url)
+    }
+    playoutCurrentIndex = -1
+    if playoutPlaying {
+      playoutAdvance()
+    } else {
+      playoutPendingAdvance = true
+    }
   }
 
   private func playoutItemEnded(_ item: PlayoutItem) {
@@ -2198,6 +2242,7 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     playoutFailedIndex = -1
     playoutUndecodable = false
     playoutCurrentIndex = -1
+    playoutSessionToken = nil
     playoutSessionEnded = false
     playoutPendingAdvance = false
     playoutPlaying = false
@@ -2209,6 +2254,9 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
 
   private func emitPlayoutEvent(_ type: String, index: Int? = nil, positionMs: Double? = nil) {
     var data: JSObject = ["type": type, "session": playoutSession]
+    if let sessionToken = playoutSessionToken {
+      data["sessionToken"] = sessionToken
+    }
     if let index = index {
       data["index"] = index
     }
