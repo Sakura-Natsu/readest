@@ -52,6 +52,10 @@ struct WebBrowserImage {
 final class WebBrowserController: UIViewController, WKNavigationDelegate, WKUIDelegate,
   WKDownloadDelegate
 {
+  private static let allowedWebViewSchemes: Set<String> = ["http", "https", "about", "blob", "data"]
+  private static let allowedExternalSchemes: Set<String> = ["mailto"]
+  private static let maxConfirmUrlChars = 200
+
   private let args: WebBrowserArgs
   private let bg: UIColor
   private let fg: UIColor
@@ -320,7 +324,12 @@ final class WebBrowserController: UIViewController, WKNavigationDelegate, WKUIDe
       UIAction(
         title: args.label("openInBrowser", "Open in Browser"), image: UIImage(systemName: "safari")
       ) { [weak self] _ in
-        if let url = self?.webView.url { UIApplication.shared.open(url) }
+        if let url = self?.webView.url,
+          let scheme = url.scheme?.lowercased(),
+          scheme == "http" || scheme == "https"
+        {
+          UIApplication.shared.open(url)
+        }
       })
     actions.append(
       UIAction(title: args.label("copyLink", "Copy Link"), image: UIImage(systemName: "link")) {
@@ -436,6 +445,25 @@ final class WebBrowserController: UIViewController, WKNavigationDelegate, WKUIDe
     }
   }
 
+  private func confirmOpenExternal(_ url: URL, scheme: String) {
+    guard presentedViewController == nil else { return }
+    let raw = url.absoluteString
+    let displayUrl =
+      raw.count > Self.maxConfirmUrlChars
+      ? String(raw.prefix(Self.maxConfirmUrlChars)) + "\u{2026}" : raw
+    let alert = UIAlertController(
+      title: "Open external link?",
+      message: "This page wants to open an external \"\(scheme)\" link:\n\n\(displayUrl)",
+      preferredStyle: .alert
+    )
+    alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+    alert.addAction(
+      UIAlertAction(title: "Open", style: .default) { _ in
+        UIApplication.shared.open(url)
+      })
+    present(alert, animated: true)
+  }
+
   private func finish(_ hash: String?, page: WebBrowserPage? = nil, image: WebBrowserImage? = nil) {
     if finished { return }
     finished = true
@@ -479,16 +507,20 @@ final class WebBrowserController: UIViewController, WKNavigationDelegate, WKUIDe
       return
     }
     let scheme = url.scheme?.lowercased() ?? ""
-    if scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob"
-      && scheme != "data"
-    {
-      UIApplication.shared.open(url)
+    if Self.allowedExternalSchemes.contains(scheme) {
+      confirmOpenExternal(url, scheme: scheme)
+      decisionHandler(.cancel, preferences)
+      return
+    }
+    if !Self.allowedWebViewSchemes.contains(scheme) {
       decisionHandler(.cancel, preferences)
       return
     }
     // target=_blank: keep the user in this browser.
     if navigationAction.targetFrame == nil {
-      webView.load(navigationAction.request)
+      if scheme == "http" || scheme == "https" {
+        webView.load(navigationAction.request)
+      }
       decisionHandler(.cancel, preferences)
       return
     }
@@ -529,7 +561,12 @@ final class WebBrowserController: UIViewController, WKNavigationDelegate, WKUIDe
     _ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures
   ) -> WKWebView? {
-    if navigationAction.targetFrame?.isMainFrame != true {
+    if navigationAction.targetFrame?.isMainFrame != true,
+      let url = navigationAction.request.url,
+      url.host != "readest-browser.invalid",
+      let scheme = url.scheme?.lowercased(),
+      scheme == "http" || scheme == "https"
+    {
       webView.load(navigationAction.request)
     }
     return nil
