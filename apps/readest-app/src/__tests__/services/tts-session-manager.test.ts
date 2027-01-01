@@ -56,7 +56,28 @@ vi.mock('@/services/statistics/ttsStatsRecorder', () => ({
   },
 }));
 
-import { TTSSessionManager, getBookHashFromKey } from '@/services/tts/TTSSessionManager';
+const tauriMocks = vi.hoisted(() => ({
+  invoke: vi.fn().mockResolvedValue(undefined),
+  listeners: new Map<string, Array<(payload: unknown) => void>>(),
+  addPluginListener: vi.fn(),
+}));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (...args: unknown[]) => tauriMocks.invoke(...args),
+  addPluginListener: (plugin: string, event: string, cb: (payload: unknown) => void) => {
+    tauriMocks.addPluginListener(plugin, event, cb);
+    const key = `${plugin}:${event}`;
+    const list = tauriMocks.listeners.get(key) ?? [];
+    list.push(cb);
+    tauriMocks.listeners.set(key, list);
+    return Promise.resolve({ unregister: vi.fn() });
+  },
+}));
+
+import {
+  TTSSessionManager,
+  TTS_STOP_AT_CHAPTER_END,
+  getBookHashFromKey,
+} from '@/services/tts/TTSSessionManager';
 import type { TTSController } from '@/services/tts/TTSController';
 import { DAILY_QUOTA_EXCEEDED } from '@/services/tts/providers/types';
 import { eventDispatcher } from '@/utils/event';
@@ -501,5 +522,179 @@ describe('TTSSessionManager', () => {
       vi.unstubAllGlobals();
       t.mockRestore();
     }
+  });
+
+  describe('dual-layer sleep timer and state sync', () => {
+    const prevPlatform = process.env['NEXT_PUBLIC_APP_PLATFORM'];
+
+    beforeEach(() => {
+      tauriMocks.invoke.mockReset().mockResolvedValue(undefined);
+      tauriMocks.addPluginListener.mockClear();
+      tauriMocks.listeners.clear();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      if (prevPlatform === undefined) {
+        delete process.env['NEXT_PUBLIC_APP_PLATFORM'];
+      } else {
+        process.env['NEXT_PUBLIC_APP_PLATFORM'] = prevPlatform;
+      }
+    });
+
+    test('emits sleep-timer-changed on setSleepTimer, setStopAtChapterEnd, claim re-arm, and stopActive', async () => {
+      vi.useFakeTimers();
+      const events: Array<{
+        timeoutOption: number;
+        timeoutTimestamp: number;
+        stopAtChapterEnd: boolean;
+      }> = [];
+      manager.addEventListener('sleep-timer-changed', (e: Event) => {
+        events.push(
+          (
+            e as CustomEvent<{
+              timeoutOption: number;
+              timeoutTimestamp: number;
+              stopAtChapterEnd: boolean;
+            }>
+          ).detail,
+        );
+      });
+
+      claim();
+      const now = Date.now();
+      manager.setSleepTimer(60);
+      expect(events.at(-1)).toEqual({
+        timeoutOption: 60,
+        timeoutTimestamp: now + 60_000,
+        stopAtChapterEnd: false,
+      });
+
+      manager.setStopAtChapterEnd(true);
+      expect(events.at(-1)).toEqual({
+        timeoutOption: TTS_STOP_AT_CHAPTER_END,
+        timeoutTimestamp: 0,
+        stopAtChapterEnd: true,
+      });
+
+      manager.setSleepTimer(120);
+      const nextFiresAt = Date.now() + 120_000;
+      const replacement = new FakeController();
+      claim('hashA-r2', replacement);
+      expect(events.at(-1)).toEqual({
+        timeoutOption: 120,
+        timeoutTimestamp: nextFiresAt,
+        stopAtChapterEnd: false,
+      });
+
+      await manager.stopActive('user');
+      expect(events.at(-1)).toEqual({
+        timeoutOption: 0,
+        timeoutTimestamp: 0,
+        stopAtChapterEnd: false,
+      });
+    });
+
+    test('syncs native sleep timer commands on Tauri and falls back gracefully on errors', async () => {
+      vi.useFakeTimers();
+      process.env['NEXT_PUBLIC_APP_PLATFORM'] = 'tauri';
+      claim();
+
+      const firesAt = Date.now() + 90_000;
+      manager.setSleepTimer(90);
+      await vi.waitFor(() =>
+        expect(tauriMocks.invoke).toHaveBeenCalledWith('plugin:native-tts|set_sleep_timer', {
+          payload: { firesAtMs: firesAt },
+        }),
+      );
+
+      manager.setSleepTimer(0);
+      await vi.waitFor(() =>
+        expect(tauriMocks.invoke).toHaveBeenCalledWith('plugin:native-tts|cancel_sleep_timer'),
+      );
+
+      tauriMocks.invoke.mockRejectedValueOnce(new Error('native plugin unavailable'));
+      expect(() => manager.setSleepTimer(30)).not.toThrow();
+      await Promise.resolve();
+    });
+
+    test('handles native sleep-timer-fired idempotently with JS timeout without double shutdown', async () => {
+      vi.useFakeTimers();
+      process.env['NEXT_PUBLIC_APP_PLATFORM'] = 'tauri';
+
+      const tauriManager = new TTSSessionManager();
+      const ctrl = new FakeController();
+      tauriManager.claim('hashA-r1', ctrl as unknown as TTSController, meta('hashA-r1'));
+
+      tauriManager.setSleepTimer(5);
+
+      await vi.waitFor(() =>
+        expect(tauriMocks.listeners.get('native-tts:sleep-timer-fired')?.length).toBeGreaterThan(0),
+      );
+
+      // Native fires first.
+      for (const cb of tauriMocks.listeners.get('native-tts:sleep-timer-fired') ?? []) {
+        cb({});
+      }
+      await vi.runAllTimersAsync();
+
+      expect(ctrl.shutdown).toHaveBeenCalledTimes(1);
+      expect(tauriManager.getActiveSession()).toBeNull();
+      expect(statsMocks.instances[0]!.stop).toHaveBeenCalledTimes(1);
+    });
+
+    test('reconciles expired wall-clock deadline on highlight mark after persisting location', async () => {
+      vi.useFakeTimers();
+      controller.isViewAttached = false;
+      claim();
+
+      const now = Date.now();
+      manager.setSleepTimer(60);
+
+      // Simulate system clock jumping past the deadline without setTimeout firing.
+      vi.setSystemTime(now + 65_000);
+      controller.emitMark('epubcfi(/6/2!/4/2/1:0)');
+      await Promise.resolve();
+
+      // Location must be persisted before shutdown runs.
+      expect(setConfig).toHaveBeenCalled();
+      expect(controller.shutdown).toHaveBeenCalledTimes(1);
+      expect(manager.getActiveSession()).toBeNull();
+    });
+
+    test('reconciles expired wall-clock deadline when document becomes visible', async () => {
+      vi.useFakeTimers();
+      const docListeners = new Map<string, Set<() => void>>();
+      const fakeDoc = {
+        visibilityState: 'hidden',
+        addEventListener: (type: string, fn: () => void) => {
+          const set = docListeners.get(type) ?? new Set();
+          set.add(fn);
+          docListeners.set(type, set);
+        },
+        removeEventListener: (type: string, fn: () => void) => {
+          docListeners.get(type)?.delete(fn);
+        },
+      };
+      vi.stubGlobal('document', fakeDoc);
+
+      const visManager = new TTSSessionManager();
+      const ctrl = new FakeController();
+      visManager.claim('hashA-r1', ctrl as unknown as TTSController, meta('hashA-r1'));
+
+      const now = Date.now();
+      visManager.setSleepTimer(60);
+
+      vi.setSystemTime(now + 70_000);
+      fakeDoc.visibilityState = 'visible';
+      for (const fn of docListeners.get('visibilitychange') ?? []) {
+        fn();
+      }
+      await Promise.resolve();
+
+      expect(ctrl.shutdown).toHaveBeenCalledTimes(1);
+      expect(visManager.getActiveSession()).toBeNull();
+    });
   });
 });

@@ -1,6 +1,7 @@
 package com.readest.native_tts
 
 import com.readest.native_tts.R
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -315,6 +316,8 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
         private const val RESUME_MEDIA_ID = "readest_resume_last_book"
         const val ACTION_ACTIVATE_SESSION = "ACTIVATE_SESSION"
         private const val ACTION_START_COLD_EPUB = "START_COLD_EPUB"
+        private const val ACTION_SLEEP_TIMER_FIRED = "com.readest.native_tts.SLEEP_TIMER_FIRED"
+        private const val SLEEP_TIMER_REQUEST_CODE = 1003
         private const val HIGHLIGHT_PASSAGE = "com.readest.native_tts.HIGHLIGHT_PASSAGE"
         private const val EXTRA_BOOK_HASH = "book_hash"
         private const val COLD_TTS_INIT_TIMEOUT_MS = 8_000L
@@ -343,6 +346,11 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
         // Plays (true) or pauses (false) NativeTTSPlugin's playout player.
         @Volatile
         var playoutControl: ((Boolean) -> Unit)? = null
+        // Stops NativeTTSPlugin's playout player and TextToSpeech when the native sleep timer fires.
+        @Volatile
+        var sleepTimerStopAudio: (() -> Unit)? = null
+        @Volatile
+        private var sleepTimerDeadlineMs: Long = 0L
         @Volatile
         private var pendingBookHash: String? = null
 
@@ -627,6 +635,119 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
                 service.applyPlaybackState(playing)
             }
         }
+
+        private fun sleepTimerPendingIntent(context: Context, flags: Int): PendingIntent? =
+            PendingIntent.getBroadcast(
+                context.applicationContext,
+                SLEEP_TIMER_REQUEST_CODE,
+                Intent(ACTION_SLEEP_TIMER_FIRED).setPackage(context.packageName),
+                flags,
+            )
+
+        fun scheduleSleepTimer(context: Context, firesAtMs: Long) {
+            cancelSleepTimer(context)
+            if (firesAtMs <= 0L) return
+            sleepTimerDeadlineMs = firesAtMs
+
+            // Schedule an AlarmManager fallback so Android Doze mode cannot
+            // defer bedtime playback shutdown while the screen is locked.
+            val alarmManager = context.applicationContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+            val pendingIntent = sleepTimerPendingIntent(
+                context,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            if (alarmManager != null && pendingIntent != null) {
+                try {
+                    when {
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                            if (alarmManager.canScheduleExactAlarms()) {
+                                alarmManager.setExactAndAllowWhileIdle(
+                                    AlarmManager.RTC_WAKEUP,
+                                    firesAtMs,
+                                    pendingIntent,
+                                )
+                            } else {
+                                alarmManager.setAndAllowWhileIdle(
+                                    AlarmManager.RTC_WAKEUP,
+                                    firesAtMs,
+                                    pendingIntent,
+                                )
+                            }
+                        }
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.M -> {
+                            alarmManager.setExactAndAllowWhileIdle(
+                                AlarmManager.RTC_WAKEUP,
+                                firesAtMs,
+                                pendingIntent,
+                            )
+                        }
+                        else -> {
+                            alarmManager.setExact(AlarmManager.RTC_WAKEUP, firesAtMs, pendingIntent)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w("MediaPlaybackService", "AlarmManager sleep timer schedule failed", e)
+                }
+            }
+
+            val service = instance ?: return
+            Handler(Looper.getMainLooper()).post { service.armSleepTimerHandler(firesAtMs) }
+        }
+
+        fun cancelSleepTimer(context: Context?) {
+            sleepTimerDeadlineMs = 0L
+            if (context != null) {
+                val alarmManager =
+                    context.applicationContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                val pendingIntent = sleepTimerPendingIntent(
+                    context,
+                    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+                )
+                if (pendingIntent != null) {
+                    alarmManager?.cancel(pendingIntent)
+                    pendingIntent.cancel()
+                }
+            }
+            val service = instance ?: return
+            Handler(Looper.getMainLooper()).post { service.clearSleepTimerHandler() }
+        }
+    }
+
+    private val sleepTimerRunnable = Runnable { handleSleepTimerFired() }
+    private val sleepTimerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == ACTION_SLEEP_TIMER_FIRED) {
+                handleSleepTimerFired()
+            }
+        }
+    }
+
+    private fun armSleepTimerHandler(firesAtMs: Long) {
+        mainHandler.removeCallbacks(sleepTimerRunnable)
+        val delayMs = firesAtMs - System.currentTimeMillis()
+        if (delayMs <= 0L) {
+            handleSleepTimerFired()
+        } else {
+            mainHandler.postDelayed(sleepTimerRunnable, delayMs)
+        }
+    }
+
+    private fun clearSleepTimerHandler() {
+        mainHandler.removeCallbacks(sleepTimerRunnable)
+    }
+
+    private fun handleSleepTimerFired() {
+        if (sleepTimerDeadlineMs <= 0L) return
+        cancelSleepTimer(this)
+        Log.i("MediaPlaybackService", "Native sleep timer fired")
+        sleepTimerStopAudio?.invoke()
+        markLastBookStopped(this)
+        MediaSessionActivationState.requestDeactivation()
+        deactivateSession()
+        pluginEventTrigger?.invoke(
+            "sleep-timer-fired",
+            JSObject().apply { put("firedAtMs", System.currentTimeMillis()) },
+        )
     }
 
     override fun onCreate() {
@@ -635,6 +756,12 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
         // this instance or serving any artwork to clients.
         artworkFiles.pruneAbandoned(cacheDir)
         instance = this
+        ContextCompat.registerReceiver(
+            this,
+            sleepTimerReceiver,
+            IntentFilter(ACTION_SLEEP_TIMER_FIRED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
         // Android Auto binds this service cold (no session); restore the
         // persisted library and last-book fallback before it requests a root.
         loadLastBook(this)
@@ -719,9 +846,13 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
         // Always post the notification: activation arrives through
         // startForegroundService, which requires startForeground promptly.
         showNotification(PlaybackStateCompat.STATE_PLAYING)
+        if (sleepTimerDeadlineMs > 0L) {
+            armSleepTimerHandler(sleepTimerDeadlineMs)
+        }
     }
 
     private fun deactivateSession() {
+        cancelSleepTimer(this)
         if (!sessionActive) return
         clearColdTtsPlayback()
         sessionActive = false
@@ -1097,6 +1228,7 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
 
         override fun onPause() {
             if (!sessionActive) return
+            cancelSleepTimer(this@MediaPlaybackService)
             // An explicit user pause must stick: cancel any pending
             // resume-after-interruption.
             resumeOnFocusGain = false
@@ -1747,6 +1879,12 @@ class MediaPlaybackService : MediaBrowserServiceCompat() {
     }
 
     override fun onDestroy() {
+        cancelSleepTimer(this)
+        try {
+            unregisterReceiver(sleepTimerReceiver)
+        } catch (_: Exception) {
+            // Receiver was already unregistered.
+        }
         instance = null
         cancelSelectionWatchdog()
         clearColdTtsPlayback()

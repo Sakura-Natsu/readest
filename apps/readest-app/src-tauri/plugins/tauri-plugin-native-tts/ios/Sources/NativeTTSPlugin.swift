@@ -66,6 +66,10 @@ class SetMediaSessionActiveArgs: Decodable {
   let foregroundServiceText: String?
 }
 
+struct SetSleepTimerArgs: Decodable {
+  let firesAtMs: Double?
+}
+
 struct PlayoutEnqueueArgs: Decodable {
   let session: Int
   let index: Int
@@ -546,6 +550,10 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
   // tokens and remove only our own on teardown.
   private var remoteCommandTargets: [(MPRemoteCommand, Any)] = []
   private var mediaSessionActive = false
+  // Native bedtime sleep timer: runs on the app process main RunLoop so
+  // locked-screen playback stops on time even when the WKWebView content
+  // process is suspended.
+  private var sleepTimer: Timer?
   // Rate at which ElapsedPlaybackTime advances while playing (1.0 for
   // rate-scaled TTS timelines, actual speed for unscaled audiobooks).
   private var mediaPlaybackRate: Double = 1.0
@@ -698,6 +706,7 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
 
   @objc public func stop(_ invoke: Invoke) {
     DispatchQueue.main.async {
+      self.cancelSleepTimer()
       self.synthesizer.stopSpeaking(at: .immediate)
       self.utteranceIds.removeAll()
     }
@@ -958,6 +967,59 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     }
   }
 
+  // MARK: - Native sleep timer
+
+  @objc public func set_sleep_timer(_ invoke: Invoke) {
+    do {
+      let args = try invoke.parseArgs(SetSleepTimerArgs.self)
+      let firesAtMs = args.firesAtMs ?? 0
+      DispatchQueue.main.async {
+        self.cancelSleepTimer()
+        guard firesAtMs > 0 else { return }
+        let delay = (firesAtMs / 1000.0) - Date().timeIntervalSince1970
+        if delay <= 0 {
+          self.handleSleepTimerFired()
+          return
+        }
+        // Native Timer runs in the app process so a suspended WKWebView cannot
+        // defer bedtime playback shutdown past the deadline.
+        self.sleepTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) {
+          [weak self] _ in
+          self?.handleSleepTimerFired()
+        }
+      }
+      invoke.resolve()
+    } catch {
+      invoke.reject("Failed to set sleep timer: \(error.localizedDescription)")
+    }
+  }
+
+  @objc public func cancel_sleep_timer(_ invoke: Invoke) {
+    DispatchQueue.main.async {
+      self.cancelSleepTimer()
+    }
+    invoke.resolve()
+  }
+
+  private func cancelSleepTimer() {
+    sleepTimer?.invalidate()
+    sleepTimer = nil
+  }
+
+  private func handleSleepTimerFired() {
+    cancelSleepTimer()
+    keepAliveLog.log("sleep timer fired natively")
+    abortPlayout()
+    synthesizer.stopSpeaking(at: .immediate)
+    utteranceIds.removeAll()
+    if coldReadAloud != nil {
+      stopColdReadAloud(keepMediaSession: false)
+    }
+    webViewPlaying = false
+    deactivateRemoteCommands()
+    trigger("sleep-timer-fired", data: ["firedAtMs": Date().timeIntervalSince1970 * 1000.0])
+  }
+
   // MARK: - Permissions
 
   // iOS lock-screen / now-playing needs no runtime permission. Resolve the
@@ -1176,6 +1238,7 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     addRemoteTarget(center.pauseCommand) { [weak self] _ in
       guard let self = self else { return .success }
       keepAliveLog.log("pauseCommand")
+      self.cancelSleepTimer()
       // The driver's Pause cancels an interruption's pending resume.
       if self.coldReadAloud != nil { self.interruptionForwarded = false }
       self.triggerMediaSession("media-session-pause")
@@ -1188,6 +1251,7 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
     addRemoteTarget(center.togglePlayPauseCommand) { [weak self] _ in
       guard let self = self else { return .success }
       keepAliveLog.log("toggleCommand")
+      if self.isPlaybackActive { self.cancelSleepTimer() }
       if self.coldReadAloud?.isPlaying == true { self.interruptionForwarded = false }
       self.triggerMediaSession("media-session-toggle")
       return .success
@@ -1273,6 +1337,7 @@ class NativeTTSPlugin: Plugin, AVSpeechSynthesizerDelegate {
   }
 
   private func deactivateRemoteCommands() {
+    cancelSleepTimer()
     for (command, token) in remoteCommandTargets {
       command.removeTarget(token)
     }

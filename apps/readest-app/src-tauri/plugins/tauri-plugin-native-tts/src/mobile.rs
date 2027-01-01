@@ -170,3 +170,17 @@ impl<R: Runtime> NativeTts<R> {
             .map_err(Into::into)
     }
 }
+
+impl<R: Runtime> NativeTts<R> {
+    pub fn set_sleep_timer(&self, payload: SetSleepTimerRequest) -> crate::Result<()> {
+        self.0
+            .run_mobile_plugin("set_sleep_timer", payload)
+            .map_err(Into::into)
+    }
+
+    pub fn cancel_sleep_timer(&self) -> crate::Result<()> {
+        self.0
+            .run_mobile_plugin("cancel_sleep_timer", ())
+            .map_err(Into::into)
+    }
+}

@@ -154,6 +154,21 @@ const PlayerView = ({
     return () => ttsSessionManager.removeEventListener('session-changed', onSessionChanged);
   }, [book.hash, controller, onGoBack]);
 
+  useEffect(() => {
+    const onSleepTimerChanged = () => {
+      if (ttsSessionManager.getStopAtChapterEnd()) {
+        setTimeoutOption(TTS_STOP_AT_CHAPTER_END);
+        setTimeoutTimestamp(0);
+      } else {
+        const timer = ttsSessionManager.getSleepTimer();
+        setTimeoutOption(timer?.timeoutSec ?? 0);
+        setTimeoutTimestamp(timer?.firesAt ?? 0);
+      }
+    };
+    ttsSessionManager.addEventListener('sleep-timer-changed', onSleepTimerChanged);
+    return () => ttsSessionManager.removeEventListener('sleep-timer-changed', onSleepTimerChanged);
+  }, []);
+
   // The first track could not be loaded. The session's end leaves this page
   // (above), and the controller's toast would go with it (#9474).
   useEffect(() => {

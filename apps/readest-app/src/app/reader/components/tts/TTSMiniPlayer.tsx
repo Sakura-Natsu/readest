@@ -35,6 +35,7 @@ import { useCountdownLabel } from './useCountdownLabel';
 import { formatRate } from './SpeedRuler';
 import BufferingRing from './BufferingRing';
 import { getTTSMiniPlayerBottomOffset } from '../../utils/ttsMiniPlayerPosition';
+import { TTS_STOP_AT_CHAPTER_END } from '@/services/tts/TTSSessionManager';
 
 // Playback-settings glyph: a hex nut whose top-right edge is left open so
 // the current speed sits in the gap (podcast-player convention). The number
@@ -101,6 +102,7 @@ type TTSMiniPlayerProps = {
   audioTransport: boolean;
   // A PDF: the large step moves by page.
   stepsByPage?: boolean;
+  timeoutOption?: number;
   timeoutTimestamp: number;
   chapterRemainingSec: number | null;
   gridInsets: Insets;
@@ -139,6 +141,7 @@ const TTSMiniPlayer = ({
   hasTimeline,
   audioTransport,
   stepsByPage,
+  timeoutOption = 0,
   timeoutTimestamp,
   chapterRemainingSec,
   gridInsets,
@@ -162,6 +165,8 @@ const TTSMiniPlayer = ({
   const progress = useBookProgress(bookKey);
   const playback = usePlaybackInfo({ bookKey, isEink, onGetPlaybackInfo });
   const timerLabel = useCountdownLabel(timeoutTimestamp);
+  const sleepTimerLabel =
+    timeoutOption === TTS_STOP_AT_CHAPTER_END ? _('End of Chapter') : timerLabel;
   const iconSize14 = useResponsiveSize(14);
   const iconSize20 = useResponsiveSize(20);
   const iconSize26 = useResponsiveSize(26);
@@ -359,8 +364,8 @@ const TTSMiniPlayer = ({
                 )}
               </div>
             </div>
-            {timerLabel && (
-              <span className='shrink-0 text-xs tabular-nums opacity-70'>{timerLabel}</span>
+            {sleepTimerLabel && (
+              <span className='shrink-0 text-xs tabular-nums opacity-70'>{sleepTimerLabel}</span>
             )}
             <div dir='ltr' className='flex shrink-0 items-center gap-1'>
               <button
@@ -589,18 +594,25 @@ const TTSMiniPlayer = ({
                   {compactLabel}
                 </span>
               )}
-              {timerLabel && (
-                // An armed sleep timer stacks on its own line, w-0 so it never
+              {sleepTimerLabel && (
+                // An armed countdown stacks on its own line with w-0 so it never
                 // sizes the box (a "149:59" timer is wider than the floor):
                 // only the time may move the glyphs. justify-center overflows
                 // it evenly both sides; the icon's shrink-0 keeps it from
-                // collapsing into the zero width.
+                // collapsing into the zero width. "End of Chapter" is wider
+                // than the right-edge padding, so let it participate in layout
+                // and truncate instead of clipping against overflow-hidden.
                 <span
-                  className='text-base-content/60 flex w-0 shrink-0 items-center justify-center gap-0.5 text-xs tabular-nums'
+                  className={clsx(
+                    'text-base-content/60 flex items-center justify-center gap-0.5 text-xs tabular-nums',
+                    timeoutOption === TTS_STOP_AT_CHAPTER_END
+                      ? 'max-w-full truncate'
+                      : 'w-0 shrink-0 whitespace-nowrap',
+                  )}
                   style={timeTextSize(0.75)}
                 >
                   <MdAlarm className='shrink-0' size={iconSize14} aria-hidden='true' />
-                  {timerLabel}
+                  {sleepTimerLabel}
                 </span>
               )}
             </div>

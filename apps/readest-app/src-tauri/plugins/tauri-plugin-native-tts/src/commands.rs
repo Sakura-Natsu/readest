@@ -205,6 +205,19 @@ pub(crate) async fn playout_position<R: Runtime>(
     app.native_tts().playout_position()
 }
 
+#[command]
+pub(crate) async fn set_sleep_timer<R: Runtime>(
+    app: AppHandle<R>,
+    payload: SetSleepTimerRequest,
+) -> Result<()> {
+    app.native_tts().set_sleep_timer(payload)
+}
+
+#[command]
+pub(crate) async fn cancel_sleep_timer<R: Runtime>(app: AppHandle<R>) -> Result<()> {
+    app.native_tts().cancel_sleep_timer()
+}
+
 // Desktop only: on mobile the native plugin owns listener registration, and a
 // Rust handler for these would shadow it.
 #[cfg(desktop)]

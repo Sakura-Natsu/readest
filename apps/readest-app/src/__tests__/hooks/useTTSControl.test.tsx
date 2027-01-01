@@ -223,6 +223,7 @@ vi.mock('@/services/tts', () => ({
       setHighlightGranularity: vi.fn(),
       setHideTextAhead: vi.fn(),
       setSkipInlineAnnotations: vi.fn(),
+      setParagraphMergeMode: vi.fn(),
       setSkipEmbeddedTranslation: vi.fn(),
       setCustomTTSServices: vi.fn(),
       setLang: vi.fn(),
@@ -3475,6 +3476,7 @@ describe('useTTSControl background session lifecycle', () => {
     setHighlightGranularity: vi.fn(),
     setHideTextAhead: vi.fn(),
     setSkipInlineAnnotations: vi.fn(),
+    setParagraphMergeMode: vi.fn(),
     setSkipEmbeddedTranslation: vi.fn(),
     setCustomTTSServices: vi.fn(),
     drawLoopRange: vi.fn(),
@@ -4172,5 +4174,117 @@ describe('useTTSControl hide text ahead (#8715)', () => {
     } finally {
       theme.isDarkMode = false;
     }
+  });
+});
+
+describe('useTTSControl sleep timer sync and manual stop reset', () => {
+  const sessionListeners = new Map<string, Set<EventListener>>();
+
+  beforeEach(() => {
+    ttsControllerInstances.length = 0;
+    pendingInitResolvers.length = 0;
+    sessionListeners.clear();
+    mockSessionManager.getSessionByHash.mockReturnValue(null);
+    mockSessionManager.getActiveSession.mockReturnValue(null);
+    mockSessionManager.getStopAtChapterEnd.mockReturnValue(false);
+    mockSessionManager.getSleepTimer.mockReturnValue(null);
+    mockSessionManager.addEventListener.mockImplementation(
+      (type: string, listener: EventListener) => {
+        const set = sessionListeners.get(type) ?? new Set();
+        set.add(listener);
+        sessionListeners.set(type, set);
+      },
+    );
+    mockSessionManager.removeEventListener.mockImplementation(
+      (type: string, listener: EventListener) => {
+        sessionListeners.get(type)?.delete(listener);
+      },
+    );
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  const emitSleepTimerChanged = () => {
+    for (const listener of sessionListeners.get('sleep-timer-changed') ?? []) {
+      listener(new CustomEvent('sleep-timer-changed'));
+    }
+  };
+
+  it('syncs timeoutOption and timeoutTimestamp on sleep-timer-changed events', () => {
+    let latest: ReturnType<typeof useTTSControl> | null = null;
+    const Probe = () => {
+      latest = useTTSControl({ bookKey: 'book-1' });
+      return null;
+    };
+
+    render(<Probe />);
+    expect(latest!.timeoutOption).toBe(0);
+    expect(latest!.timeoutTimestamp).toBe(0);
+
+    const firesAt = Date.now() + 300_000;
+    mockSessionManager.getSleepTimer.mockReturnValue({ timeoutSec: 300, firesAt } as never);
+    act(() => emitSleepTimerChanged());
+    expect(latest!.timeoutOption).toBe(300);
+    expect(latest!.timeoutTimestamp).toBe(firesAt);
+
+    mockSessionManager.getStopAtChapterEnd.mockReturnValue(true);
+    mockSessionManager.getSleepTimer.mockReturnValue(null);
+    act(() => emitSleepTimerChanged());
+    expect(latest!.timeoutOption).toBe(-1);
+    expect(latest!.timeoutTimestamp).toBe(0);
+
+    mockSessionManager.getStopAtChapterEnd.mockReturnValue(false);
+    mockSessionManager.getSleepTimer.mockReturnValue(null);
+    act(() => emitSleepTimerChanged());
+    expect(latest!.timeoutOption).toBe(0);
+    expect(latest!.timeoutTimestamp).toBe(0);
+  });
+
+  it('resets isPaused, timeoutOption, and timeoutTimestamp synchronously in handleStop', async () => {
+    let latest: ReturnType<typeof useTTSControl> | null = null;
+    const Probe = () => {
+      latest = useTTSControl({ bookKey: 'book-1' });
+      return null;
+    };
+
+    render(<Probe />);
+    await act(async () => {
+      const p = eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      while (pendingInitResolvers.length > 0) pendingInitResolvers.shift()!();
+      await p;
+    });
+
+    // Simulate paused playback with an armed sleep timer.
+    act(() => {
+      latest!.handleSelectTimeout('book-1', 600);
+    });
+    await act(async () => {
+      await latest!.handleTogglePlay();
+    });
+    expect(latest!.isPaused).toBe(true);
+    expect(latest!.timeoutOption).toBe(600);
+    expect(latest!.timeoutTimestamp).toBeGreaterThan(0);
+
+    // Keep stopController pending to confirm handleStop stays non-blocking.
+    let resolveStop: () => void = () => {};
+    mockSessionManager.stopController.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        resolveStop = resolve;
+      }),
+    );
+
+    act(() => {
+      void eventDispatcher.dispatch('tts-stop', { bookKey: 'book-1' });
+    });
+
+    expect(latest!.isPlaying).toBe(false);
+    expect(latest!.isPaused).toBe(false);
+    expect(latest!.timeoutOption).toBe(0);
+    expect(latest!.timeoutTimestamp).toBe(0);
+
+    resolveStop();
   });
 });

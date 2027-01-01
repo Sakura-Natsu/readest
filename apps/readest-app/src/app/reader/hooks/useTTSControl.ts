@@ -347,6 +347,23 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bookKey]);
 
+  // Keep reader sleep timer UI in sync when another surface (e.g. PlayerView)
+  // or the session manager itself arms, updates, or clears the sleep timer.
+  useEffect(() => {
+    const onSleepTimerChanged = () => {
+      if (ttsSessionManager.getStopAtChapterEnd()) {
+        setTimeoutOption(TTS_STOP_AT_CHAPTER_END);
+        setTimeoutTimestamp(0);
+      } else {
+        const timer = ttsSessionManager.getSleepTimer();
+        setTimeoutOption(timer?.timeoutSec ?? 0);
+        setTimeoutTimestamp(timer?.firesAt ?? 0);
+      }
+    };
+    ttsSessionManager.addEventListener('sleep-timer-changed', onSleepTimerChanged);
+    return () => ttsSessionManager.removeEventListener('sleep-timer-changed', onSleepTimerChanged);
+  }, []);
+
   // Opening a book whose hash doesn't match the active session stops it —
   // unless that session's book is still mounted elsewhere (split view).
   useEffect(() => {
@@ -1148,6 +1165,9 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       pausedStartRef.current = null;
       setTtsController(null);
       setIsPlaying(false);
+      setIsPaused(false);
+      setTimeoutOption(0);
+      setTimeoutTimestamp(0);
       emitPlaybackState('stopped');
       onRequestHidePanel?.();
       setShowIndicator(false);

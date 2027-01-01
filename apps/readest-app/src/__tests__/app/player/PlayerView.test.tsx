@@ -37,6 +37,8 @@ vi.mock('@/app/reader/components/tts/TTSScrubber', () => ({
 
 const mocks = vi.hoisted(() => ({
   getSessionByHash: vi.fn(() => null as { bookKey: string; controller: unknown } | null),
+  getStopAtChapterEnd: vi.fn(() => false),
+  getSleepTimer: vi.fn(() => null as { timeoutSec: number; firesAt: number } | null),
   sessionListeners: new Set<() => void>(),
   loadAbsEpisodes: vi.fn(),
 }));
@@ -45,8 +47,8 @@ vi.mock('@/services/tts/TTSSessionManager', () => ({
   TTS_STOP_AT_CHAPTER_END: -1,
   ttsSessionManager: {
     getSessionByHash: mocks.getSessionByHash,
-    getStopAtChapterEnd: () => false,
-    getSleepTimer: () => null,
+    getStopAtChapterEnd: () => mocks.getStopAtChapterEnd(),
+    getSleepTimer: () => mocks.getSleepTimer(),
     setStopAtChapterEnd: vi.fn(),
     setSleepTimer: vi.fn(),
     addEventListener: (_type: string, fn: () => void) => {
@@ -583,6 +585,37 @@ describe('PlayerView picker sheets', () => {
 
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.getByTestId('scrubber')).toBeTruthy();
+  });
+
+  it('updates displayed sleep timer caption when sleep-timer-changed fires', () => {
+    mocks.getStopAtChapterEnd.mockReturnValue(false);
+    mocks.getSleepTimer.mockReturnValue(null);
+    const controller = audiobookOf('ep1');
+    render(
+      <PlayerView
+        book={book}
+        bookKey='h1-ep1'
+        controller={asController(controller)}
+        onGoBack={vi.fn()}
+        onSelectEpisode={vi.fn()}
+        pendingEpisodeId={null}
+      />,
+    );
+
+    expect(screen.getByLabelText('Sleep Timer').textContent).toContain('Sleep Timer');
+
+    mocks.getStopAtChapterEnd.mockReturnValue(true);
+    act(() => {
+      for (const listener of mocks.sessionListeners) listener();
+    });
+    expect(screen.getByLabelText('Sleep Timer').textContent).toContain('End of Chapter');
+
+    mocks.getStopAtChapterEnd.mockReturnValue(false);
+    mocks.getSleepTimer.mockReturnValue(null);
+    act(() => {
+      for (const listener of mocks.sessionListeners) listener();
+    });
+    expect(screen.getByLabelText('Sleep Timer').textContent).toContain('Sleep Timer');
   });
 
   it('opens the Chapters picker and tapping a chapter seeks and closes the sheet', () => {

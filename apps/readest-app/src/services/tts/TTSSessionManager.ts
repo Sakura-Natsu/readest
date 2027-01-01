@@ -8,6 +8,7 @@
 // the app-level playback state relay. It is a per-webview singleton by design
 // (multi-window desktop keeps its current per-window behavior).
 
+import { addPluginListener, invoke } from '@tauri-apps/api/core';
 import env from '@/services/environment';
 import { TtsStatsRecorder, type TtsStatsSession } from '@/services/statistics/ttsStatsRecorder';
 import i18n from '@/i18n/i18n';
@@ -36,6 +37,14 @@ export const asTTSController = (source: PlaybackSource | null | undefined): TTSC
 // the existing timeout-option picker can carry this mode without a parallel
 // UI element.
 export const TTS_STOP_AT_CHAPTER_END = -1;
+
+export interface TTSSleepTimerState {
+  timeoutOption: number;
+  timeoutTimestamp: number;
+  stopAtChapterEnd: boolean;
+}
+
+const isTauriPlatform = (): boolean => process.env['NEXT_PUBLIC_APP_PLATFORM'] === 'tauri';
 
 export interface TTSSession {
   bookHash: string;
@@ -69,6 +78,9 @@ export class TTSSessionManager extends EventTarget {
   #sleepTimer: ReturnType<typeof setTimeout> | null = null;
   #sleepTimeoutSec = 0;
   #sleepFiresAt = 0;
+  #nativeSleepTimerArmed = false;
+  #nativeSleepTimerListener: Promise<{ unregister: () => Promise<void> } | null> | null = null;
+  #visibilityListenerAttached = false;
   // The duration last chosen in the picker. Unlike the armed timer above it
   // outlives a stop, so the next session in this app launch starts with the
   // same timer; it is never persisted, so a new launch starts with none.
@@ -275,11 +287,13 @@ export class TTSSessionManager extends EventTarget {
   // and can actually stop a background session (a hook-local timer would
   // fire into a dead closure and orphan the audio).
   setSleepTimer(seconds: number): void {
-    this.#clearSleepTimer();
+    this.#clearSleepTimer(false);
     this.#chosenSleepSec = Math.max(seconds, 0);
     if (seconds > 0) {
       this.#setStopAtChapterEnd(false);
       this.#armSleepTimer(seconds);
+    } else {
+      this.#emitSleepTimerChanged();
     }
   }
 
@@ -290,6 +304,13 @@ export class TTSSessionManager extends EventTarget {
       this.#sleepTimer = null;
       void this.stopActive('timeout');
     }, seconds * 1000);
+    this.#attachVisibilityListener();
+    if (isTauriPlatform()) {
+      this.#nativeSleepTimerArmed = true;
+      void this.#ensureNativeSleepTimerListener();
+      void this.#syncNativeSleepTimer(this.#sleepFiresAt);
+    }
+    this.#emitSleepTimerChanged();
   }
 
   getSleepTimer(): { timeoutSec: number; firesAt: number } | null {
@@ -305,10 +326,11 @@ export class TTSSessionManager extends EventTarget {
   // with the numeric timer (enabling one clears the other).
   setStopAtChapterEnd(enabled: boolean): void {
     if (enabled) {
-      this.#clearSleepTimer();
+      this.#clearSleepTimer(false);
       this.#chosenSleepSec = 0;
     }
     this.#setStopAtChapterEnd(enabled);
+    this.#emitSleepTimerChanged();
   }
 
   getStopAtChapterEnd(): boolean {
@@ -322,13 +344,94 @@ export class TTSSessionManager extends EventTarget {
     }
   }
 
-  #clearSleepTimer(): void {
+  #clearSleepTimer(emit = true): void {
+    const hadTimer =
+      this.#sleepTimer !== null || this.#sleepTimeoutSec > 0 || this.#sleepFiresAt > 0;
     if (this.#sleepTimer) {
       clearTimeout(this.#sleepTimer);
       this.#sleepTimer = null;
     }
     this.#sleepTimeoutSec = 0;
     this.#sleepFiresAt = 0;
+    this.#detachVisibilityListener();
+    if (this.#nativeSleepTimerArmed) {
+      this.#nativeSleepTimerArmed = false;
+      void this.#syncNativeSleepTimer(0);
+    }
+    if (emit && hadTimer) {
+      this.#emitSleepTimerChanged();
+    }
+  }
+
+  #checkSleepDeadline(): boolean {
+    if (this.#sleepFiresAt > 0 && Date.now() >= this.#sleepFiresAt) {
+      void this.stopActive('timeout');
+      return true;
+    }
+    return false;
+  }
+
+  #onVisibilityChange = (): void => {
+    this.#checkSleepDeadline();
+  };
+
+  #attachVisibilityListener(): void {
+    if (this.#visibilityListenerAttached || typeof document === 'undefined') return;
+    document.addEventListener('visibilitychange', this.#onVisibilityChange);
+    this.#visibilityListenerAttached = true;
+  }
+
+  #detachVisibilityListener(): void {
+    if (!this.#visibilityListenerAttached || typeof document === 'undefined') return;
+    document.removeEventListener('visibilitychange', this.#onVisibilityChange);
+    this.#visibilityListenerAttached = false;
+  }
+
+  async #ensureNativeSleepTimerListener(): Promise<void> {
+    if (!isTauriPlatform() || this.#nativeSleepTimerListener) return;
+    this.#nativeSleepTimerListener = (async () => {
+      try {
+        return await addPluginListener('native-tts', 'sleep-timer-fired', () => {
+          void this.stopActive('timeout');
+        });
+      } catch {
+        this.#nativeSleepTimerListener = null;
+        return null;
+      }
+    })();
+    await this.#nativeSleepTimerListener;
+  }
+
+  async #syncNativeSleepTimer(firesAtMs: number): Promise<void> {
+    if (!isTauriPlatform()) return;
+    try {
+      if (firesAtMs > 0) {
+        await invoke('plugin:native-tts|set_sleep_timer', { payload: { firesAtMs } });
+      } else {
+        await invoke('plugin:native-tts|cancel_sleep_timer');
+      }
+    } catch {
+      // Web/desktop builds without native mobile sleep timer commands fall back
+      // cleanly to the JS wall-clock reconciliation path.
+    }
+  }
+
+  #emitSleepTimerChanged(): void {
+    const timeoutOption = this.#stopAtChapterEnd
+      ? TTS_STOP_AT_CHAPTER_END
+      : this.#sleepTimer
+        ? this.#sleepTimeoutSec
+        : 0;
+    const timeoutTimestamp = this.#sleepTimer ? this.#sleepFiresAt : 0;
+    this.dispatchEvent(
+      new CustomEvent<TTSSleepTimerState>('sleep-timer-changed', {
+        detail: {
+          timeoutOption,
+          timeoutTimestamp,
+          stopAtChapterEnd: this.#stopAtChapterEnd,
+        },
+      }),
+    );
   }
 
   // Flush and drop the recorder. It owns a heartbeat interval, so it must never
@@ -382,6 +485,7 @@ export class TTSSessionManager extends EventTarget {
       const { cfi, range } = (e as CustomEvent<{ cfi: string; range?: Range }>).detail;
       this.#statsRecorder?.onMark(cfi, range);
       this.#persistLocation(cfi);
+      this.#checkSleepDeadline();
     };
     controller.addEventListener('tts-state-change', this.#onStateChange);
     controller.addEventListener('tts-session-ended', this.#onSessionEnded);

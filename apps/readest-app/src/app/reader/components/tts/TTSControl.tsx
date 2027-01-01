@@ -161,6 +161,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           hasTimeline={hasTimeline}
           audioTransport={audioTransport}
           stepsByPage={tts.stepsByPage}
+          timeoutOption={tts.timeoutOption}
           timeoutTimestamp={tts.timeoutTimestamp}
           chapterRemainingSec={tts.chapterRemainingSec}
           gridInsets={gridInsets}
