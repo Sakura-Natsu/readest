@@ -1,5 +1,12 @@
 import clsx from 'clsx';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import { MdPlayArrow } from 'react-icons/md';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
@@ -21,6 +28,8 @@ const COMMIT_WATCHDOG_MS = 15000;
 // A page lookup resolves a CFI against a freshly parsed copy of the section,
 // so it waits for the drag to settle instead of firing per line crossed.
 const PAGE_LOOKUP_DEBOUNCE_MS = 150;
+// Number of lyric lines to jump on PageUp / PageDown keyboard navigation.
+const KEYBOARD_PAGE_STEP = 5;
 
 type TTSLyricsViewProps = {
   lines: string[];
@@ -248,17 +257,67 @@ const TTSLyricsView = ({
     };
   }, [rowIndex, onGetLyricPage]);
 
+  const handleKeyDownCapture = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.target instanceof HTMLElement && e.target.closest('select, button, input, textarea, a')) {
+      return;
+    }
+    if (lines.length === 0) return;
+
+    if (
+      e.key === 'ArrowUp' ||
+      e.key === 'ArrowDown' ||
+      e.key === 'PageUp' ||
+      e.key === 'PageDown'
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      const delta =
+        e.key === 'ArrowUp'
+          ? -1
+          : e.key === 'ArrowDown'
+            ? 1
+            : e.key === 'PageUp'
+              ? -KEYBOARD_PAGE_STEP
+              : KEYBOARD_PAGE_STEP;
+      const baseIndex =
+        seekIndex ?? (activeIndex >= 0 && activeIndex < lines.length ? activeIndex : 0);
+      const nextIndex = Math.max(0, Math.min(lines.length - 1, baseIndex + delta));
+      seekingRef.current = true;
+      setSeekIndex(nextIndex);
+      armIdleTimer();
+      const el = scrollerRef.current;
+      if (el && centersRef.current.length === lines.length) {
+        const top = lyricScrollTopFor(
+          centersRef.current,
+          heightsRef.current,
+          nextIndex,
+          el.clientHeight,
+        );
+        el.scrollTo?.({ top, behavior: 'auto' });
+      }
+      return;
+    }
+
+    if ((e.key === 'Enter' || e.key === ' ') && seekIndex !== null && pending === null) {
+      e.preventDefault();
+      e.stopPropagation();
+      handlePlayFrom();
+    }
+  };
+
   const fadeMask = 'linear-gradient(to bottom, transparent, #000 16%, #000 84%, transparent)';
 
   return (
     <div className={clsx('relative min-h-24 w-full flex-1', !fill && 'sm:h-56 sm:flex-none')}>
       <div
         ref={scrollerRef}
-        className='no-scrollbar relative h-full overflow-y-auto overscroll-contain'
+        tabIndex={0}
+        className='no-scrollbar focus-visible:ring-base-content/20 relative h-full overflow-y-auto overscroll-contain rounded-xl focus-visible:outline-hidden focus-visible:ring-2'
         style={isEink ? undefined : { maskImage: fadeMask, WebkitMaskImage: fadeMask }}
         onScroll={handleScroll}
         onTouchMove={handleGestureStart}
         onWheel={handleGestureStart}
+        onKeyDownCapture={handleKeyDownCapture}
       >
         <div
           ref={contentRef}

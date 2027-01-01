@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import { useEnv } from '@/context/EnvContext';
 import { useAuth } from '@/context/AuthContext';
 import { useThemeStore } from '@/store/themeStore';
@@ -90,6 +90,10 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const _ = useTranslation();
   const { appService, envConfig } = useEnv();
   const { user } = useAuth();
+  const userIdRef = useRef(user?.id);
+  useLayoutEffect(() => {
+    userIdRef.current = user?.id;
+  }, [user?.id]);
   const { isDarkMode, themeCode } = useThemeStore();
   const getBookData = useBookDataStore((s) => s.getBookData);
   const getView = useReaderStore((s) => s.getView);
@@ -1058,10 +1062,10 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       ...ttsHighlightOptions,
       color: getAnnotationOverlayColor(ttsHighlightOptions.style, ttsHighlightOptions.color, {
         isBwEink,
-        isDarkMode,
+        isDarkMode: useThemeStore.getState().isDarkMode,
       }),
     }),
-    [isDarkMode],
+    [],
   );
 
   useEffect(() => {
@@ -1080,6 +1084,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     viewSettings?.ttsHighlightOptions,
     viewSettings?.isEink,
     viewSettings?.isColorEink,
+    isDarkMode,
     getTTSHighlightOptions,
   ]);
 
@@ -1289,7 +1294,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         const ttsController = new TTSController(
           appService,
           view,
-          !!user?.id,
+          !!userIdRef.current,
           preprocessSSMLForTTS,
           handleSectionChange,
         );
@@ -1622,6 +1627,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       ttsControllerRef.current?.setParagraphGap(paragraphGap);
       const viewSettings = getViewSettings(bookKey);
       if (viewSettings) {
+        viewSettings.ttsRate = rate;
         viewSettings.ttsSentenceGap = sentenceGap;
         viewSettings.ttsParagraphGap = paragraphGap;
         setViewSettings(bookKey, viewSettings);
@@ -1629,6 +1635,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
       // Read the store fresh at call time: a `settings` captured at render goes
       // stale if anything else persisted settings since this hook mounted.
       const { settings, setSettings, saveSettings } = useSettingsStore.getState();
+      settings.globalViewSettings.ttsRate = rate;
       settings.globalViewSettings.ttsSentenceGap = sentenceGap;
       settings.globalViewSettings.ttsParagraphGap = paragraphGap;
       setSettings(settings);
@@ -1636,42 +1643,62 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     },
     [bookKey, envConfig, getViewSettings, setViewSettings],
   );
+  const applyRateScaledGapsRef = useRef(applyRateScaledGaps);
+  useLayoutEffect(() => {
+    applyRateScaledGapsRef.current = applyRateScaledGaps;
+  }, [applyRateScaledGaps]);
+
+  const rateChangeInFlightRef = useRef(false);
+  const pendingRateRef = useRef<number | null>(null);
 
   // Rate/voice/timeout/bar controls
   // rate range: 0.5 - 3, 1.0 is normal speed.
-  // Short throttle: live AVPlayer rate changes are cheap; the old 3s window
-  // dropped trailing slider commits so the UI showed a new speed while audio
-  // kept the previous one.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const handleSetRate = useCallback(
-    throttle(async (rate: number) => {
-      // Before the controller check: the rate is persisted whether or not a
-      // session is running (the RSVP overlay can set it with Read Aloud
-      // stopped), so the pauses have to follow it either way or the next
-      // session starts with pauses scaled for the old rate.
-      applyRateScaledGaps(rate);
-      const ttsController = ttsControllerRef.current;
-      if (!ttsController) return;
-      // Native MO / Edge AVPlayer can change rate without tearing down the
-      // session. stop→start on continuous narration was racing the rate
-      // invoke and often left playback at the old speed.
-      if (
-        ttsController.state === 'playing' &&
-        ttsController.ttsClient.getCapabilities().liveRateChange
-      ) {
-        await ttsController.setRate(rate);
-        return;
+  // Serialized with an in-flight guard and pending-rate coalescing so rapid
+  // commits on non-live engines never overlap stop -> setRate -> start calls.
+  const handleSetRate = useCallback((rate: number) => {
+    if (rateChangeInFlightRef.current) {
+      pendingRateRef.current = rate;
+      return;
+    }
+    rateChangeInFlightRef.current = true;
+    void (async () => {
+      let nextRate: number | null = rate;
+      try {
+        while (nextRate !== null) {
+          const currentRate = nextRate;
+          pendingRateRef.current = null;
+          // Before the controller check: the rate is persisted whether or not a
+          // session is running (the RSVP overlay can set it with Read Aloud
+          // stopped), so the pauses have to follow it either way or the next
+          // session starts with pauses scaled for the old rate.
+          applyRateScaledGapsRef.current(currentRate);
+          const ttsController = ttsControllerRef.current;
+          if (ttsController) {
+            // Native MO / Edge AVPlayer can change rate without tearing down the
+            // session. stop→start on continuous narration was racing the rate
+            // invoke and often left playback at the old speed.
+            if (
+              ttsController.state === 'playing' &&
+              ttsController.ttsClient.getCapabilities().liveRateChange
+            ) {
+              await ttsController.setRate(currentRate);
+            } else if (ttsController.state === 'playing') {
+              await ttsController.stop();
+              if (ttsControllerRef.current !== ttsController) break;
+              await ttsController.setRate(currentRate);
+              if (ttsControllerRef.current !== ttsController) break;
+              await ttsController.start();
+            } else {
+              await ttsController.setRate(currentRate);
+            }
+          }
+          nextRate = pendingRateRef.current;
+        }
+      } finally {
+        rateChangeInFlightRef.current = false;
       }
-      if (ttsController.state === 'playing') {
-        await ttsController.stop();
-        await ttsController.setRate(rate);
-        await ttsController.start();
-      } else {
-        await ttsController.setRate(rate);
-      }
-    }, 200),
-    [],
-  );
+    })();
+  }, []);
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   // `resume`: read on with the new voice even though reading is stopped (a

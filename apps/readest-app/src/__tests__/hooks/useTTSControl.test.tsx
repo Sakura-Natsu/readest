@@ -12,8 +12,9 @@ vi.mock('@/context/EnvContext', () => ({
   }),
 }));
 
+const mockAuth = vi.hoisted(() => ({ user: null as { id: string } | null }));
 vi.mock('@/context/AuthContext', () => ({
-  useAuth: () => ({ user: null }),
+  useAuth: () => ({ user: mockAuth.user }),
 }));
 
 const theme = vi.hoisted(() => ({ isDarkMode: false }));
@@ -223,6 +224,7 @@ vi.mock('@/services/tts', () => ({
       setHighlightGranularity: vi.fn(),
       setHideTextAhead: vi.fn(),
       setSkipInlineAnnotations: vi.fn(),
+      setParagraphMergeMode: vi.fn(),
       setSkipEmbeddedTranslation: vi.fn(),
       setCustomTTSServices: vi.fn(),
       setLang: vi.fn(),
@@ -3476,6 +3478,7 @@ describe('useTTSControl background session lifecycle', () => {
     setHideTextAhead: vi.fn(),
     setSkipInlineAnnotations: vi.fn(),
     setSkipEmbeddedTranslation: vi.fn(),
+    setParagraphMergeMode: vi.fn(),
     setCustomTTSServices: vi.fn(),
     drawLoopRange: vi.fn(),
     getVoiceId: vi.fn().mockReturnValue(''),
@@ -3768,11 +3771,13 @@ describe('useTTSControl gap control (handleSetSentenceGap / handleSupportsGapCon
 
     expect(controller.setSentenceGap).toHaveBeenCalledWith(0.1);
     expect(controller.setParagraphGap).toHaveBeenCalledWith(0.2);
+    expect(mockViewSettings.ttsRate).toBe(2);
     expect(mockViewSettings.ttsSentenceGap).toBe(0.1);
     expect(mockViewSettings.ttsParagraphGap).toBe(0.2);
+    expect(mockSettings.globalViewSettings.ttsRate).toBe(2);
     expect(mockSettings.globalViewSettings.ttsSentenceGap).toBe(0.1);
     expect(mockSettings.globalViewSettings.ttsParagraphGap).toBe(0.2);
-    expect(mockSaveSettings).toHaveBeenCalled();
+    expect(mockSaveSettings).toHaveBeenCalledTimes(1);
   });
 
   // The RSVP overlay can set the rate before Read Aloud has ever started, and
@@ -4172,5 +4177,161 @@ describe('useTTSControl hide text ahead (#8715)', () => {
     } finally {
       theme.isDarkMode = false;
     }
+  });
+});
+
+describe('useTTSControl fresh auth/theme closures and serialized rate changes', () => {
+  let hookResult: ReturnType<typeof useTTSControl> | null = null;
+  function CaptureHarness() {
+    hookResult = useTTSControl({ bookKey: 'book-1' });
+    return null;
+  }
+
+  beforeEach(() => {
+    hookResult = null;
+    ttsControllerInstances.length = 0;
+    pendingInitResolvers.length = 0;
+    mockAuth.user = null;
+    theme.isDarkMode = false;
+    mockSaveSettings.mockClear();
+    mockSessionManager.getSessionByHash.mockReturnValue(null);
+    mockSessionManager.getActiveSession.mockReturnValue(null);
+    vi.mocked(TTSController).mockClear();
+  });
+
+  afterEach(() => {
+    mockAuth.user = null;
+    theme.isDarkMode = false;
+    cleanup();
+  });
+
+  it('passes current user?.id and isDarkMode to TTSController when tts-speak fires after login and theme change', async () => {
+    const prevIsEink = mockViewSettings.isEink;
+    const prevHighlightOptions = mockViewSettings.ttsHighlightOptions;
+    mockViewSettings.isEink = true;
+    mockViewSettings.ttsHighlightOptions = { style: 'underline', color: '#ffff00' };
+    try {
+      const { rerender } = render(<CaptureHarness />);
+
+      // Login and enable dark mode AFTER mount (handleTTSSpeak was registered at mount).
+      mockAuth.user = { id: 'user-123' };
+      theme.isDarkMode = true;
+      rerender(<CaptureHarness />);
+
+      await act(async () => {
+        const p = eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+        while (pendingInitResolvers.length > 0) pendingInitResolvers.shift()!();
+        await p;
+      });
+
+      // 3rd argument to new TTSController(appService, view, isAuthenticated, ...)
+      expect(vi.mocked(TTSController).mock.calls[0]![2]).toBe(true);
+      const controller = ttsControllerInstances[0] as {
+        updateHighlightOptions: ReturnType<typeof vi.fn>;
+      };
+      const darkColor = controller.updateHighlightOptions.mock.calls[0]![0].color;
+      expect(darkColor).toBe('#ffffff');
+
+      // Compare against a light-mode start to confirm dark mode was actually read.
+      cleanup();
+      ttsControllerInstances.length = 0;
+      vi.mocked(TTSController).mockClear();
+      mockAuth.user = null;
+      theme.isDarkMode = false;
+      render(<CaptureHarness />);
+      await act(async () => {
+        const p = eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+        while (pendingInitResolvers.length > 0) pendingInitResolvers.shift()!();
+        await p;
+      });
+      expect(vi.mocked(TTSController).mock.calls[0]![2]).toBe(false);
+      const lightController = ttsControllerInstances[0] as {
+        updateHighlightOptions: ReturnType<typeof vi.fn>;
+      };
+      expect(lightController.updateHighlightOptions.mock.calls[0]![0].color).toBe('#000000');
+    } finally {
+      mockViewSettings.isEink = prevIsEink;
+      mockViewSettings.ttsHighlightOptions = prevHighlightOptions;
+    }
+  });
+
+  it('serializes rapid non-live rate changes, coalesces pending rates, and writes settings once per applied rate', async () => {
+    render(<CaptureHarness />);
+    await act(async () => {
+      const p = eventDispatcher.dispatch('tts-speak', { bookKey: 'book-1' });
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      while (pendingInitResolvers.length > 0) pendingInitResolvers.shift()!();
+      await p;
+    });
+
+    const controller = ttsControllerInstances[0] as {
+      state: string;
+      ttsClient: { getCapabilities: () => { liveRateChange: boolean } };
+      stop: ReturnType<typeof vi.fn>;
+      setRate: ReturnType<typeof vi.fn>;
+      start: ReturnType<typeof vi.fn>;
+    };
+    controller.state = 'playing';
+    controller.ttsClient = { getCapabilities: () => ({ liveRateChange: false }) };
+
+    const trace: string[] = [];
+    const stopResolvers: Array<() => void> = [];
+    controller.stop.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          trace.push('stop:start');
+          stopResolvers.push(() => {
+            trace.push('stop:end');
+            resolve();
+          });
+        }),
+    );
+    controller.setRate.mockImplementation(async (rate: number) => {
+      trace.push(`setRate:${rate}`);
+    });
+    controller.start.mockImplementation(async () => {
+      trace.push('start');
+    });
+
+    mockSaveSettings.mockClear();
+
+    // Fire three rapid commits while the first stop() is still pending.
+    act(() => {
+      hookResult!.handleSetRate(1.5);
+      hookResult!.handleSetRate(1.75);
+      hookResult!.handleSetRate(2.0);
+    });
+
+    // Only the first stop() has started; 1.75 was coalesced into 2.0.
+    expect(trace).toEqual(['stop:start']);
+    expect(mockSaveSettings).toHaveBeenCalledTimes(1);
+
+    // Complete first stop -> first cycle finishes, second cycle starts for 2.0.
+    await act(async () => {
+      stopResolvers.shift()!();
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    expect(trace).toEqual(['stop:start', 'stop:end', 'setRate:1.5', 'start', 'stop:start']);
+    expect(mockSaveSettings).toHaveBeenCalledTimes(2);
+
+    // Complete second stop -> finishes cleanly at 2.0 with no overlap.
+    await act(async () => {
+      stopResolvers.shift()!();
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    expect(trace).toEqual([
+      'stop:start',
+      'stop:end',
+      'setRate:1.5',
+      'start',
+      'stop:start',
+      'stop:end',
+      'setRate:2',
+      'start',
+    ]);
+    expect(mockSaveSettings).toHaveBeenCalledTimes(2);
+    expect(mockSettings.globalViewSettings.ttsRate).toBe(2);
   });
 });

@@ -241,6 +241,13 @@ const TTSPlayerSheet = ({
     !isDownloadPremium && (!user || userProfilePlan !== undefined) ? _('Premium') : undefined;
 
   const [view, setView] = useState<SheetView>('main');
+  const prevViewRef = useRef<SheetView>('main');
+  const lastMainTriggerRef = useRef<'speed' | 'voice' | 'timer' | 'chapters' | null>(null);
+  const subViewRef = useRef<HTMLDivElement>(null);
+  const speedTriggerRef = useRef<HTMLButtonElement>(null);
+  const voiceTriggerRef = useRef<HTMLButtonElement>(null);
+  const timerTriggerRef = useRef<HTMLButtonElement>(null);
+  const chaptersTriggerRef = useRef<HTMLButtonElement>(null);
   const [voiceGroups, setVoiceGroups] = useState<TTSVoicesGroup[]>([]);
   // They are only those of the engine reading now, which a character can have.
   const [hasRoleVoices, setHasRoleVoices] = useState(false);
@@ -381,6 +388,8 @@ const TTSPlayerSheet = ({
   // Fresh open: land on the main view with current rate/voice.
   useEffect(() => {
     if (!isOpen) return;
+    prevViewRef.current = 'main';
+    lastMainTriggerRef.current = null;
     setView('main');
     setRate(getViewSettings(bookKey)?.ttsRate ?? 1.0);
     setSelectedVoice(onGetVoiceId());
@@ -388,6 +397,37 @@ const TTSPlayerSheet = ({
     setRoleId(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
+
+  // Move focus into each sub-view on entry and restore it to the triggering
+  // control when returning to the main view.
+  useEffect(() => {
+    if (!isOpen) return;
+    const prevView = prevViewRef.current;
+    prevViewRef.current = view;
+    if (prevView === view) return;
+
+    if (view === 'main') {
+      const triggerMap = {
+        speed: speedTriggerRef,
+        voice: voiceTriggerRef,
+        timer: timerTriggerRef,
+        chapters: chaptersTriggerRef,
+      };
+      const triggerKey = lastMainTriggerRef.current;
+      lastMainTriggerRef.current = null;
+      if (triggerKey) {
+        triggerMap[triggerKey].current?.focus();
+      }
+      return;
+    }
+
+    const container = subViewRef.current;
+    if (!container) return;
+    const firstFocusable = container.querySelector<HTMLElement>(
+      'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? container).focus();
+  }, [isOpen, view]);
 
   // Opened before the engine resolved its voice (on the first utterance, after
   // the clients are ready): pick it up then, without leaving the view the user
@@ -452,20 +492,9 @@ const TTSPlayerSheet = ({
 
   const handleSelectRate = (value: number) => {
     setRate(value);
-    // The pauses are derived from the rate and persisted by onSetRate's handler
-    // — every entry point that changes the rate has to re-derive them, so only
-    // one of them may own it (#5750).
+    // ttsRate and the rate-derived pauses are persisted together by onSetRate's
+    // handler so every entry point writes settings once per commit (#5750).
     onSetRate(value);
-
-    const vs = getViewSettings(bookKey)!;
-    vs.ttsRate = value;
-    setViewSettings(bookKey, vs);
-    // Read the store fresh at call time: a `settings` captured at render goes
-    // stale if anything else persisted settings since this sheet mounted.
-    const { settings, setSettings, saveSettings } = useSettingsStore.getState();
-    settings.globalViewSettings.ttsRate = value;
-    setSettings(settings);
-    saveSettings(envConfig, settings);
   };
 
   // A preview plays only while the voice list is up.
@@ -689,8 +718,10 @@ const TTSPlayerSheet = ({
   };
 
   const handleOpenDownloads = () => {
-    if (isDownloadPremium) setView('chapters');
-    else handleUpgrade();
+    if (isDownloadPremium) {
+      lastMainTriggerRef.current = 'chapters';
+      setView('chapters');
+    } else handleUpgrade();
   };
 
   const timeoutOptions = getTTSTimeoutOptions(_);
@@ -1096,9 +1127,13 @@ const TTSPlayerSheet = ({
           </div>
           <div className='flex w-full gap-2'>
             <button
+              ref={speedTriggerRef}
               type='button'
               aria-label={_('Speed')}
-              onClick={() => setView('speed')}
+              onClick={() => {
+                lastMainTriggerRef.current = 'speed';
+                setView('speed');
+              }}
               className='not-eink:bg-base-200 eink-bordered flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl'
             >
               <span className='text-sm font-semibold tabular-nums'>{formatRate(rate)}</span>
@@ -1107,9 +1142,13 @@ const TTSPlayerSheet = ({
               </span>
             </button>
             <button
+              ref={voiceTriggerRef}
               type='button'
               aria-label={_('Voice')}
-              onClick={openVoices}
+              onClick={() => {
+                lastMainTriggerRef.current = 'voice';
+                openVoices();
+              }}
               className='not-eink:bg-base-200 eink-bordered flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl'
             >
               <RiVoiceAiFill size={iconSize18} />
@@ -1118,9 +1157,13 @@ const TTSPlayerSheet = ({
               </span>
             </button>
             <button
+              ref={timerTriggerRef}
               type='button'
               aria-label={_('Sleep Timer')}
-              onClick={() => setView('timer')}
+              onClick={() => {
+                lastMainTriggerRef.current = 'timer';
+                setView('timer');
+              }}
               className='not-eink:bg-base-200 eink-bordered flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl'
             >
               <MdAlarm size={iconSize18} />
@@ -1144,6 +1187,7 @@ const TTSPlayerSheet = ({
           </div>
           {!isNarrating && downloads.supported && downloads.chapters.length > 0 && (
             <button
+              ref={chaptersTriggerRef}
               type='button'
               aria-label={_('Offline Audio')}
               onClick={handleOpenDownloads}
@@ -1170,198 +1214,205 @@ const TTSPlayerSheet = ({
           )}
         </div>
       )}
-      {view === 'chapters' && (
-        <TTSChaptersView
-          downloads={downloads}
-          activeSectionIndex={activeSectionIndex}
-          isEink={isEink}
-        />
-      )}
-      {view === 'speed' && (
-        <div className='flex w-full flex-col items-center gap-4 pb-4 pt-2'>
-          <SpeedRuler rate={rate} onSelect={handleSelectRate} />
-          {canCustomizeNarrationSkip && (
-            // The hint goes under the card: a row description is clamped to
-            // one line and cut it off on a phone.
-            <BoxedList className='w-full' description={_('Leave blank to skip by paragraph.')}>
-              <SettingsRow label={_('Skip Interval (Seconds)')}>
-                <SettingsInput
-                  type='number'
-                  inputMode='numeric'
-                  min={1}
-                  step={1}
-                  aria-label={_('Skip Interval (Seconds)')}
-                  defaultValue={skipInterval ?? ''}
-                  className='w-20'
-                  onBlur={(event) => saveSkipInterval(event.currentTarget)}
-                  // Capture phase: Dialog stops every keydown from bubbling
-                  // past its box, so a bubbling Enter handler never runs.
-                  onKeyDownCapture={(event) => {
-                    if (event.key === 'Enter') event.currentTarget.blur();
-                  }}
-                />
-              </SettingsRow>
-            </BoxedList>
-          )}
-        </div>
-      )}
-      {view === 'voice' && (
-        <div className='settings-content flex w-full flex-col gap-4 pb-4 pt-1'>
-          {!role && !isNarrating && (
-            <BoxedList>
-              <NavigationRow
-                title={_('Multi-role Narration')}
-                status={
-                  roles.enabled ? roles.characters.map(({ name }) => name).join(', ') : undefined
-                }
-                onClick={() => {
-                  voicePreview.stop();
-                  openRoles();
-                }}
-              />
-            </BoxedList>
-          )}
-          <BoxedList>
-            {role && (
-              <button
-                type='button'
-                aria-pressed={!role.voices[roleLang]}
-                onClick={() => handleSelectRoleVoice()}
-                className='focus-visible:ring-base-content/15 flex min-h-14 w-full items-center justify-between gap-3 pe-4 text-start focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset'
-              >
-                <SettingLabel>{_('Default')}</SettingLabel>
-                {!role.voices[roleLang] && <MdCheck className='h-5 w-5 shrink-0' />}
-              </button>
-            )}
-            {voiceLanguages.length > 0 && (
-              <SettingsRow label={_('Language')}>
-                <SettingsSelect
-                  value={voiceLanguage || ttsLang}
-                  onChange={handleLanguageChange}
-                  ariaLabel={_('Language')}
-                  options={voiceLanguages.map((lang) => ({
-                    value: lang,
-                    label: getVoiceLanguageName(lang),
-                  }))}
-                />
-              </SettingsRow>
-            )}
-            <SettingsRow label={_('Voice Engine')}>
-              <SettingsSelect
-                value={activeSection}
-                onChange={handleSectionChange}
-                ariaLabel={_('Voice Engine')}
-                options={sections}
-              />
-            </SettingsRow>
-          </BoxedList>
-          <div className='eink-bordered bg-base-100 focus-within:ring-base-content/15 eink:focus-within:ring-base-content flex h-9 w-full items-center rounded-lg focus-within:ring-2'>
-            <MdSearch className='text-base-content/50 ms-3 h-4 w-4 shrink-0' />
-            <input
-              type='text'
-              value={voiceQuery}
-              spellCheck={false}
-              onChange={(event) => setVoiceQuery(event.target.value)}
-              // Capture phase: the Dialog listens natively on the sheet
-              // element itself, and its bubble handler runs before React's
-              // root one — a bubble-phase stopPropagation here never fires
-              // for the keys Dialog swallows (Esc dismisses the sheet).
-              onKeyDownCapture={(event) => {
-                event.stopPropagation();
-                if (event.key === 'Escape') event.preventDefault();
-              }}
-              placeholder={_('Filter voices')}
-              aria-label={_('Filter voices')}
-              className='settings-content min-w-0 flex-1 bg-transparent px-2 focus:outline-hidden'
+      {view !== 'main' && (
+        <div ref={subViewRef} tabIndex={-1} className='w-full focus:outline-hidden'>
+          {view === 'chapters' && (
+            <TTSChaptersView
+              downloads={downloads}
+              activeSectionIndex={activeSectionIndex}
+              isEink={isEink}
             />
-            {voiceQuery && (
-              <button
-                type='button'
-                onClick={() => setVoiceQuery('')}
-                className='btn btn-ghost h-8 min-h-8 w-8 shrink-0 p-0'
-                title={_('Clear')}
-                aria-label={_('Clear')}
-              >
-                <MdClose className='text-base-content/60 h-4 w-4' />
-              </button>
-            )}
-          </div>
-          <VoiceList
-            groups={shownGroups}
-            query={voiceQuery}
-            selected={
-              role
-                ? { voiceId: role.voices[roleLang] ?? '' }
-                : voiceLanguage
-                  ? (TTSUtils.getDefaultVoice(voiceLanguage) ?? { voiceId: '' })
-                  : { voiceId: selectedVoice }
-            }
-            onSelect={(group, voice) =>
-              role
-                ? handleSelectRoleVoice(voice.id)
-                : handleSelectVoice(group, voice.id, voice.lang)
-            }
-            onUpgrade={handleUpgrade}
-            preview={voicePreview}
-          />
-        </div>
-      )}
-      {view === 'roles' && (
-        <TTSRolesView
-          roles={roles}
-          voiceNameOf={roleVoiceName}
-          onToggle={() => saveRoles({ ...roles, enabled: !roles.enabled })}
-          onOpen={(id) => {
-            setRoleId(id);
-            setView('role');
-          }}
-          onAdd={() => {
-            addedRoleId.current = uniqueId();
-            setRoleId(addedRoleId.current);
-            setView('role');
-          }}
-          onAddFromXRay={
-            clientsReady && !genderSearch && xray.missing.length > 0 ? addFromXRay : undefined
-          }
-          onAssign={genderSearch || assigned !== roles.characters ? assign : undefined}
-          onSkipGenders={genderSearch && (() => genderSearch.abort())}
-          search={speakerSearch}
-        />
-      )}
-      {view === 'role' && role && (
-        <TTSRoleView
-          key={role.id}
-          character={role}
-          voiceName={roleVoiceName(role)}
-          onChange={saveRole}
-          onPickVoice={openVoices}
-          onDelete={
-            savedRole &&
-            (() => {
-              saveRoles({
-                ...roles,
-                characters: roles.characters.filter((character) => character !== savedRole),
-              });
-              openRoles();
-            })
-          }
-        />
-      )}
-      {view === 'timer' && (
-        <div className='flex w-full flex-col pb-4'>
-          {timeoutOptions.map((option) => (
-            <button
-              key={option.value}
-              type='button'
-              onClick={() => handleSelectTimeout(option.value)}
-              className='flex w-full items-center gap-2 rounded-lg px-2 py-2 text-start'
-            >
-              <span className='flex h-6 w-6 items-center justify-center'>
-                {timeoutOption === option.value && <MdCheck className='text-base-content' />}
-              </span>
-              <span className='text-base sm:text-sm'>{option.label}</span>
-            </button>
-          ))}
+          )}
+          {view === 'speed' && (
+            <div className='flex w-full flex-col items-center gap-4 pb-4 pt-2'>
+              <SpeedRuler rate={rate} onSelect={handleSelectRate} />
+              {canCustomizeNarrationSkip && (
+                // The hint goes under the card: a row description is clamped to
+                // one line and cut it off on a phone.
+                <BoxedList className='w-full' description={_('Leave blank to skip by paragraph.')}>
+                  <SettingsRow label={_('Skip Interval (Seconds)')}>
+                    <SettingsInput
+                      type='number'
+                      inputMode='numeric'
+                      min={1}
+                      step={1}
+                      aria-label={_('Skip Interval (Seconds)')}
+                      defaultValue={skipInterval ?? ''}
+                      className='w-20'
+                      onBlur={(event) => saveSkipInterval(event.currentTarget)}
+                      // Capture phase: Dialog stops every keydown from bubbling
+                      // past its box, so a bubbling Enter handler never runs.
+                      onKeyDownCapture={(event) => {
+                        if (event.key === 'Enter') event.currentTarget.blur();
+                      }}
+                    />
+                  </SettingsRow>
+                </BoxedList>
+              )}
+            </div>
+          )}
+          {view === 'voice' && (
+            <div className='settings-content flex w-full flex-col gap-4 pb-4 pt-1'>
+              {!role && !isNarrating && (
+                <BoxedList>
+                  <NavigationRow
+                    title={_('Multi-role Narration')}
+                    status={
+                      roles.enabled
+                        ? roles.characters.map(({ name }) => name).join(', ')
+                        : undefined
+                    }
+                    onClick={() => {
+                      voicePreview.stop();
+                      openRoles();
+                    }}
+                  />
+                </BoxedList>
+              )}
+              <BoxedList>
+                {role && (
+                  <button
+                    type='button'
+                    aria-pressed={!role.voices[roleLang]}
+                    onClick={() => handleSelectRoleVoice()}
+                    className='focus-visible:ring-base-content/15 flex min-h-14 w-full items-center justify-between gap-3 pe-4 text-start focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset'
+                  >
+                    <SettingLabel>{_('Default')}</SettingLabel>
+                    {!role.voices[roleLang] && <MdCheck className='h-5 w-5 shrink-0' />}
+                  </button>
+                )}
+                {voiceLanguages.length > 0 && (
+                  <SettingsRow label={_('Language')}>
+                    <SettingsSelect
+                      value={voiceLanguage || ttsLang}
+                      onChange={handleLanguageChange}
+                      ariaLabel={_('Language')}
+                      options={voiceLanguages.map((lang) => ({
+                        value: lang,
+                        label: getVoiceLanguageName(lang),
+                      }))}
+                    />
+                  </SettingsRow>
+                )}
+                <SettingsRow label={_('Voice Engine')}>
+                  <SettingsSelect
+                    value={activeSection}
+                    onChange={handleSectionChange}
+                    ariaLabel={_('Voice Engine')}
+                    options={sections}
+                  />
+                </SettingsRow>
+              </BoxedList>
+              <div className='eink-bordered bg-base-100 focus-within:ring-base-content/15 eink:focus-within:ring-base-content flex h-9 w-full items-center rounded-lg focus-within:ring-2'>
+                <MdSearch className='text-base-content/50 ms-3 h-4 w-4 shrink-0' />
+                <input
+                  type='text'
+                  value={voiceQuery}
+                  spellCheck={false}
+                  onChange={(event) => setVoiceQuery(event.target.value)}
+                  // Capture phase: the Dialog listens natively on the sheet
+                  // element itself, and its bubble handler runs before React's
+                  // root one — a bubble-phase stopPropagation here never fires
+                  // for the keys Dialog swallows (Esc dismisses the sheet).
+                  onKeyDownCapture={(event) => {
+                    event.stopPropagation();
+                    if (event.key === 'Escape') event.preventDefault();
+                  }}
+                  placeholder={_('Filter voices')}
+                  aria-label={_('Filter voices')}
+                  className='settings-content min-w-0 flex-1 bg-transparent px-2 focus:outline-hidden'
+                />
+                {voiceQuery && (
+                  <button
+                    type='button'
+                    onClick={() => setVoiceQuery('')}
+                    className='btn btn-ghost h-8 min-h-8 w-8 shrink-0 p-0'
+                    title={_('Clear')}
+                    aria-label={_('Clear')}
+                  >
+                    <MdClose className='text-base-content/60 h-4 w-4' />
+                  </button>
+                )}
+              </div>
+              <VoiceList
+                groups={shownGroups}
+                query={voiceQuery}
+                selected={
+                  role
+                    ? { voiceId: role.voices[roleLang] ?? '' }
+                    : voiceLanguage
+                      ? (TTSUtils.getDefaultVoice(voiceLanguage) ?? { voiceId: '' })
+                      : { voiceId: selectedVoice }
+                }
+                onSelect={(group, voice) =>
+                  role
+                    ? handleSelectRoleVoice(voice.id)
+                    : handleSelectVoice(group, voice.id, voice.lang)
+                }
+                onUpgrade={handleUpgrade}
+                preview={voicePreview}
+              />
+            </div>
+          )}
+          {view === 'roles' && (
+            <TTSRolesView
+              roles={roles}
+              voiceNameOf={roleVoiceName}
+              onToggle={() => saveRoles({ ...roles, enabled: !roles.enabled })}
+              onOpen={(id) => {
+                setRoleId(id);
+                setView('role');
+              }}
+              onAdd={() => {
+                addedRoleId.current = uniqueId();
+                setRoleId(addedRoleId.current);
+                setView('role');
+              }}
+              onAddFromXRay={
+                clientsReady && !genderSearch && xray.missing.length > 0 ? addFromXRay : undefined
+              }
+              onAssign={genderSearch || assigned !== roles.characters ? assign : undefined}
+              onSkipGenders={genderSearch && (() => genderSearch.abort())}
+              search={speakerSearch}
+            />
+          )}
+          {view === 'role' && role && (
+            <TTSRoleView
+              key={role.id}
+              character={role}
+              voiceName={roleVoiceName(role)}
+              onChange={saveRole}
+              onPickVoice={openVoices}
+              onDelete={
+                savedRole &&
+                (() => {
+                  saveRoles({
+                    ...roles,
+                    characters: roles.characters.filter((character) => character !== savedRole),
+                  });
+                  openRoles();
+                })
+              }
+            />
+          )}
+          {view === 'timer' && (
+            <div className='flex w-full flex-col pb-4'>
+              {timeoutOptions.map((option) => (
+                <button
+                  key={option.value}
+                  type='button'
+                  aria-pressed={timeoutOption === option.value}
+                  onClick={() => handleSelectTimeout(option.value)}
+                  className='flex w-full items-center gap-2 rounded-lg px-2 py-2 text-start'
+                >
+                  <span className='flex h-6 w-6 items-center justify-center'>
+                    {timeoutOption === option.value && <MdCheck className='text-base-content' />}
+                  </span>
+                  <span className='text-base sm:text-sm'>{option.label}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
       {/* Pointer-only affordance in the box's bottom-end corner (it is the

@@ -64,4 +64,16 @@ describe('SpeedRuler', () => {
     render(<SpeedRuler rate={0.87} onSelect={vi.fn()} />);
     expect(screen.getByText('0.87×')).toBeTruthy();
   });
+
+  test('unmounting within 500ms of a keyboard adjustment cancels the pending rate commit', () => {
+    vi.useFakeTimers();
+    const onSelect = vi.fn();
+    const { unmount } = render(<SpeedRuler rate={1.0} onSelect={onSelect} />);
+    const slider = screen.getByRole('slider');
+    fireEvent.change(slider, { target: { value: '1.15' } });
+    fireEvent.keyUp(slider, { key: 'ArrowRight' });
+    unmount();
+    vi.advanceTimersByTime(600);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
 });

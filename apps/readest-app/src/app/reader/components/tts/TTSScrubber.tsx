@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { ChangeEvent, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from '@/hooks/useTranslation';
 import { formatPlaybackTime } from '@/utils/time';
 import { eventDispatcher } from '@/utils/event';
@@ -81,6 +81,12 @@ const TTSScrubber = ({
     }, 500);
   };
 
+  useEffect(() => {
+    return () => {
+      if (keyboardCommitRef.current) clearTimeout(keyboardCommitRef.current);
+    };
+  }, []);
+
   const { ready, stale, total, measuredFraction } = playback;
   const position = Math.min(dragValue ?? playback.position, total);
   const forceHours = total >= 3600;
@@ -104,7 +110,10 @@ const TTSScrubber = ({
         disabled={!ready || stale}
         onChange={handleChange}
         onPointerUp={handlePointerCommit}
+        onPointerCancel={handlePointerCommit}
+        onMouseUp={handlePointerCommit}
         onTouchEnd={handlePointerCommit}
+        onTouchCancel={handlePointerCommit}
         onKeyUp={handleKeyUp}
         style={{
           background: `linear-gradient(to right, currentColor 0% ${playedPct}%, color-mix(in srgb, currentColor 40%, transparent) ${playedPct}% ${bufferedPct}%, color-mix(in srgb, currentColor 15%, transparent) ${bufferedPct}% 100%)`,

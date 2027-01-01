@@ -29,6 +29,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
 
   const [showPlayerSheet, setShowPlayerSheet] = useState(false);
   const [miniPlayerHovered, setMiniPlayerHovered] = useState(false);
+  const [miniPlayerFocused, setMiniPlayerFocused] = useState(false);
   const [shouldMountBackButton, setShouldMountBackButton] = useState(false);
   const [isBackButtonVisible, setIsBackButtonVisible] = useState(false);
 
@@ -85,11 +86,16 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
     miniPlayerMounted,
     buffering,
     miniPlayerHovered,
+    miniPlayerFocused,
   );
-  // A card unmounted under the pointer (the sheet replaced it) never reports
-  // pointerleave: drop the hold, or the card would never auto-hide again.
+  // A card unmounted under the pointer or focus (the sheet replaced it) never
+  // reports pointerleave or blur: drop both holds, or the card would never
+  // auto-hide again.
   useEffect(() => {
-    if (!miniPlayerMounted) setMiniPlayerHovered(false);
+    if (!miniPlayerMounted) {
+      setMiniPlayerHovered(false);
+      setMiniPlayerFocused(false);
+    }
   }, [miniPlayerMounted]);
 
   // Paragraph Mode covers the page and follows the voice by itself, with its own
@@ -174,6 +180,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           onHighlight={handleHighlight}
           onGetPlaybackInfo={tts.handleGetPlaybackInfo}
           onPointerHoverChange={setMiniPlayerHovered}
+          onFocusChange={setMiniPlayerFocused}
         />
       )}
       {showPlayerSheet && (

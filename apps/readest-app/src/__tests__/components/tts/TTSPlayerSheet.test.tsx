@@ -765,7 +765,7 @@ describe('TTSPlayerSheet', () => {
     expect(caption.className).toContain('px-1');
   });
 
-  test('speed button drills into the ruler and releasing a drag persists the rate', () => {
+  test('speed button drills into the ruler and releasing a drag delegates rate persistence to onSetRate', () => {
     const props = makeProps();
     render(<TTSPlayerSheet {...props} />);
     fireEvent.click(screen.getByLabelText('Speed'));
@@ -774,9 +774,7 @@ describe('TTSPlayerSheet', () => {
     expect(props.onSetRate).not.toHaveBeenCalled();
     fireEvent.pointerUp(slider);
     expect(props.onSetRate).toHaveBeenCalledWith(1.5);
-    expect(viewSettings['ttsRate']).toBe(1.5);
-    expect(settings.globalViewSettings.ttsRate).toBe(1.5);
-    expect(saveSettings).toHaveBeenCalled();
+    expect(saveSettings).not.toHaveBeenCalled();
   });
 
   test('voice button drills into the voice list and selects a voice', async () => {
@@ -2123,6 +2121,61 @@ describe('TTSPlayerSheet', () => {
       fireEvent.click(screen.getByLabelText('Voice'));
       await waitFor(() => screen.getByText('Jane Reader'));
       expect(screen.queryByText('Multi-role Narration')).toBeNull();
+    });
+  });
+
+  describe('accessibility and sub-view focus management', () => {
+    test('sets aria-pressed on every sleep timer option button', () => {
+      render(<TTSPlayerSheet {...makeProps({ timeoutOption: 300 })} />);
+      fireEvent.click(screen.getByLabelText('Sleep Timer'));
+
+      const selected = screen.getByRole('button', { name: '5 minutes' });
+      const unselected = screen.getByRole('button', { name: 'No Timeout' });
+      expect(selected.getAttribute('aria-pressed')).toBe('true');
+      expect(unselected.getAttribute('aria-pressed')).toBe('false');
+    });
+
+    test('moves focus into speed, timer, chapters, voice, roles, and role sub-views and restores focus on back to main', async () => {
+      const downloads = {
+        ...makeProps().downloads,
+        supported: true,
+        chapters: [{ key: 'c1', label: 'Ch 1', startSection: 0, endSection: 1 }],
+      };
+      render(<TTSPlayerSheet {...makeProps({ downloads })} />);
+
+      // speed -> back -> restores Speed button
+      fireEvent.click(screen.getByLabelText('Speed'));
+      expect(document.activeElement).toBe(screen.getByRole('slider', { name: 'Speed' }));
+      fireEvent.click(screen.getByLabelText('Go Back'));
+      expect(document.activeElement).toBe(screen.getByLabelText('Speed'));
+
+      // timer -> select option -> restores Sleep Timer button
+      fireEvent.click(screen.getByLabelText('Sleep Timer'));
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: 'No Timeout' }));
+      fireEvent.click(screen.getByRole('button', { name: '5 minutes' }));
+      expect(document.activeElement).toBe(screen.getByLabelText('Sleep Timer'));
+
+      // chapters -> back -> restores Offline Audio button
+      fireEvent.click(screen.getByLabelText('Offline Audio'));
+      expect(document.activeElement?.textContent).toContain('chapters-view');
+      fireEvent.click(screen.getByLabelText('Go Back'));
+      expect(document.activeElement).toBe(screen.getByLabelText('Offline Audio'));
+
+      // voice -> roles -> role -> back -> back -> back -> restores Voice button
+      fireEvent.click(screen.getByLabelText('Voice'));
+      expect(document.activeElement?.textContent).toContain('Multi-role Narration');
+      fireEvent.click(screen.getByText('Multi-role Narration'));
+      expect(document.activeElement).toBeInstanceOf(HTMLElement);
+      expect(document.activeElement?.closest('[role="dialog"]')).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Add Character' }));
+      expect(document.activeElement).toBeInstanceOf(HTMLElement);
+      expect(document.activeElement?.closest('[role="dialog"]')).toBeTruthy();
+
+      fireEvent.click(screen.getByLabelText('Go Back')); // role -> roles
+      fireEvent.click(screen.getByLabelText('Go Back')); // roles -> voice
+      fireEvent.click(screen.getByLabelText('Go Back')); // voice -> main
+      expect(document.activeElement).toBe(screen.getByLabelText('Voice'));
     });
   });
 });

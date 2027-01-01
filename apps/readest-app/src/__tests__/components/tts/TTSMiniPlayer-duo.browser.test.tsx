@@ -82,7 +82,7 @@ const renderCard = (width: number, height: number, gridInsets: Insets, buttons =
       />
     </div>,
   );
-  return container.querySelector<HTMLElement>('[role="status"]')!.getBoundingClientRect();
+  return container.querySelector<HTMLElement>('[role="region"]')!.getBoundingClientRect();
 };
 
 const insets = (left: number, right: number): Insets => ({ top: 0, right, bottom: 0, left });
