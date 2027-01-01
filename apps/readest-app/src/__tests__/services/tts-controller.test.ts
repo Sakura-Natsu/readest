@@ -4288,4 +4288,104 @@ describe('TTSController', () => {
       }
     });
   });
+
+  describe('ruby CFI expansion on position events and CFI getters', () => {
+    const buildRubyDoc = (html: string) => {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(`<!DOCTYPE html><body>${html}</body>`, 'text/html');
+      const content = (
+        mockView.renderer.getContents() as unknown as Array<{ doc: Document; index: number }>
+      )[0]!;
+      content.doc = doc;
+      return doc;
+    };
+
+    test('expands spoken Japanese kana <rt> ranges over <ruby> across all CFI emitters and getters', async () => {
+      const doc = buildRubyDoc('<p><ruby>漢字<rt>かんじ</rt></ruby></p>');
+      const p = doc.querySelector('p')!;
+      const rtText = doc.querySelector('rt')!.firstChild as Text;
+      const rtRange = doc.createRange();
+      rtRange.setStart(rtText, 0);
+      rtRange.setEnd(rtText, rtText.data.length);
+
+      await controller.initViewTTS(0);
+      vi.mocked(mockView.tts!.setMark).mockReturnValue(rtRange.cloneRange());
+      vi.mocked(mockView.tts!.getLastRange).mockReturnValue(rtRange.cloneRange());
+
+      const seenRanges: Range[] = [];
+      mockView.getCFI = vi.fn((_index: number, r?: Range) => {
+        if (r) seenRanges.push(r.cloneRange());
+        return r?.startContainer === p ? 'cfi-ruby-expanded' : 'cfi-rt-raw';
+      });
+
+      const positions: Array<{ cfi: string; kind: string }> = [];
+      controller.addEventListener('tts-position', (e) => {
+        const detail = (e as CustomEvent<{ cfi: string; kind: string }>).detail;
+        positions.push({ cfi: detail.cfi, kind: detail.kind });
+      });
+
+      // 1. dispatchSpeakMark (sentence)
+      controller.dispatchSpeakMark({ offset: 0, name: '0', text: 'かんじ', language: 'ja' });
+      expect(positions.at(-1)).toEqual({ cfi: 'cfi-ruby-expanded', kind: 'sentence' });
+      expect(seenRanges.at(-1)?.toString()).toBe('漢字かんじ');
+
+      // 2. getCurrentPlaybackCfi (sentence fallback before word highlight)
+      expect(controller.getCurrentPlaybackCfi()).toBe('cfi-ruby-expanded');
+
+      // 3. redispatchPosition (sentence)
+      controller.redispatchPosition();
+      expect(positions.at(-1)).toEqual({ cfi: 'cfi-ruby-expanded', kind: 'sentence' });
+
+      // 4. prepareSpeakWords + dispatchSpeakWord (word)
+      controller.prepareSpeakWords(['かんじ']);
+      controller.dispatchSpeakWord(0);
+      expect(positions.at(-1)).toEqual({ cfi: 'cfi-ruby-expanded', kind: 'word' });
+      expect(seenRanges.at(-1)?.toString()).toBe('漢字かんじ');
+
+      // 5. getCurrentHighlightCfi & getCurrentPlaybackCfi (word)
+      expect(controller.getCurrentHighlightCfi()).toBe('cfi-ruby-expanded');
+      expect(controller.getCurrentPlaybackCfi()).toBe('cfi-ruby-expanded');
+
+      // 6. redispatchPosition (word)
+      controller.redispatchPosition();
+      expect(positions.at(-1)).toEqual({ cfi: 'cfi-ruby-expanded', kind: 'word' });
+    });
+
+    test('does not expand WordLens [cfi-skip] / [cfi-inert] gloss ruby ranges', async () => {
+      const doc = buildRubyDoc(
+        '<p><ruby cfi-skip="">manuals<rt cfi-inert="">マニュアル</rt></ruby></p>',
+      );
+      const ruby = doc.querySelector('ruby')!;
+      const baseText = ruby.firstChild as Text;
+      const baseRange = doc.createRange();
+      baseRange.setStart(baseText, 0);
+      baseRange.setEnd(baseText, baseText.data.length);
+
+      await controller.initViewTTS(0);
+      vi.mocked(mockView.tts!.setMark).mockReturnValue(baseRange.cloneRange());
+      vi.mocked(mockView.tts!.getLastRange).mockReturnValue(baseRange.cloneRange());
+
+      mockView.getCFI = vi.fn((_index: number, r?: Range) =>
+        r?.startContainer === baseText ? 'cfi-base-unexpanded' : 'cfi-unexpectedly-expanded',
+      );
+
+      const positions: Array<{ cfi: string; kind: string }> = [];
+      controller.addEventListener('tts-position', (e) => {
+        const detail = (e as CustomEvent<{ cfi: string; kind: string }>).detail;
+        positions.push({ cfi: detail.cfi, kind: detail.kind });
+      });
+
+      controller.dispatchSpeakMark({ offset: 0, name: '0', text: 'manuals', language: 'en' });
+      expect(positions.at(-1)).toEqual({ cfi: 'cfi-base-unexpanded', kind: 'sentence' });
+      expect(controller.getCurrentPlaybackCfi()).toBe('cfi-base-unexpanded');
+
+      controller.prepareSpeakWords(['manuals']);
+      controller.dispatchSpeakWord(0);
+      expect(positions.at(-1)).toEqual({ cfi: 'cfi-base-unexpanded', kind: 'word' });
+      expect(controller.getCurrentHighlightCfi()).toBe('cfi-base-unexpanded');
+
+      controller.redispatchPosition();
+      expect(positions.at(-1)).toEqual({ cfi: 'cfi-base-unexpanded', kind: 'word' });
+    });
+  });
 });

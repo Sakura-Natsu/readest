@@ -1291,7 +1291,17 @@ export class RSVPController extends EventTarget {
     doc: Document,
     docIndex: number,
   ): RsvpWord[] {
-    const excludeTags = new Set(['SCRIPT', 'STYLE', 'NAV', 'HEADER', 'FOOTER', 'ASIDE']);
+    const excludeTags = new Set([
+      'SCRIPT',
+      'STYLE',
+      'NAV',
+      'HEADER',
+      'FOOTER',
+      'ASIDE',
+      'RT',
+      'RP',
+      'RTC',
+    ]);
     const words: RsvpWord[] = [];
 
     const walk = (node: Node): void => {
@@ -1335,7 +1345,7 @@ export class RSVPController extends EventTarget {
       if (node.nodeType !== Node.ELEMENT_NODE) return;
 
       const el = node as HTMLElement;
-      if (excludeTags.has(el.tagName.toUpperCase())) return;
+      if (excludeTags.has(el.tagName.toUpperCase()) || el.hasAttribute?.('cfi-inert')) return;
 
       const style = el.ownerDocument.defaultView?.getComputedStyle(el);
       if (style?.display === 'none' || style?.visibility === 'hidden') return;

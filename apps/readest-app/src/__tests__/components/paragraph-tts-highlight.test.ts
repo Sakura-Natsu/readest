@@ -5,6 +5,8 @@ import {
   decideParagraphTtsHighlight,
   buildTtsHighlightCssText,
 } from '@/app/reader/components/paragraph/paragraphTts';
+import { getTextSubRange } from '@/services/tts/wordHighlight';
+import { expandRangeOverRuby } from '@/utils/ruby';
 
 // Build a paragraph element and return both the element and its
 // selectNodeContents range (what the iterator hands paragraph mode).
@@ -70,6 +72,53 @@ describe('computeParagraphHighlightOffsets (#3235)', () => {
     const target = rangeInNode(p.firstChild!, 3, 3); // empty
 
     expect(computeParagraphHighlightOffsets(range, target)).toBeNull();
+  });
+
+  test('Japanese kana furigana excludes muted base kanji and aligns through paragraph end', () => {
+    const { p, range } = makeParagraph('私の<ruby>漢字<rt>かんじ</rt></ruby>です');
+    const ruby = p.querySelector('ruby')!;
+    const rubyRange = document.createRange();
+    rubyRange.selectNode(ruby);
+
+    // Spoken text is "私のかんじです": "私の" (2) + "かんじ" (3) + "です" (2).
+    const rubyOffsets = computeParagraphHighlightOffsets(range, rubyRange);
+    expect(rubyOffsets).toEqual({ start: 2, end: 5 });
+    const resolvedRuby = getTextSubRange(range, rubyOffsets!.start, rubyOffsets!.end);
+    expect(resolvedRuby?.toString()).toBe('かんじ');
+    expect(expandRangeOverRuby(resolvedRuby!).toString()).toBe('漢字かんじ');
+
+    // Final word after furigana must not drift or return null from getTextSubRange.
+    const tail = p.lastChild!;
+    const tailTarget = rangeInNode(tail, 0, 2); // "です"
+    const tailOffsets = computeParagraphHighlightOffsets(range, tailTarget);
+    expect(tailOffsets).toEqual({ start: 5, end: 7 });
+    expect(getTextSubRange(range, tailOffsets!.start, tailOffsets!.end)?.toString()).toBe('です');
+  });
+
+  test('pinyin and emphasis-dot ruby exclude muted <rt> annotations', () => {
+    const { p, range } = makeParagraph(
+      '<ruby>中文<rt>zhōngwén</rt></ruby>と<ruby>強調<rt>・・</rt></ruby>終わり',
+    );
+    const tail = p.lastChild!; // "終わり"
+    const tailTarget = rangeInNode(tail, 0, 3);
+
+    // Spoken text is "中文と強調終わり": "中文"(2) + "と"(1) + "強調"(2) = 5.
+    const offsets = computeParagraphHighlightOffsets(range, tailTarget);
+    expect(offsets).toEqual({ start: 5, end: 8 });
+    expect(getTextSubRange(range, offsets!.start, offsets!.end)?.toString()).toBe('終わり');
+  });
+
+  test('WordLens [cfi-inert] glosses do not shift offsets of subsequent or final words', () => {
+    const { p, range } = makeParagraph(
+      'The <ruby cfi-skip="">manuals<rt cfi-inert="">マニュアル</rt></ruby> and <ruby cfi-skip="">guides<rt cfi-inert="">ガイド</rt></ruby> help.',
+    );
+    const tail = p.lastChild!; // " help."
+    const finalWord = rangeInNode(tail, 1, 6); // "help."
+
+    // Spoken text is "The manuals and guides help." (28 chars); "help." is [23, 28).
+    const offsets = computeParagraphHighlightOffsets(range, finalWord);
+    expect(offsets).toEqual({ start: 23, end: 28 });
+    expect(getTextSubRange(range, offsets!.start, offsets!.end)?.toString()).toBe('help.');
   });
 });
 
