@@ -278,6 +278,25 @@ describe('EdgeSpeechTTS on Cloudflare Workers', () => {
       expect(outcome.state).toBe('WebSocket timed out waiting for audio.');
       expect(socket.close).toHaveBeenCalled();
     });
+
+    test('caller AbortSignal cancels an active Workers WebSocket immediately', async () => {
+      const socket = {
+        accept: vi.fn(),
+        send: vi.fn(),
+        close: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      await mockWorkersSocket(socket);
+      const { EdgeSpeechTTS } = await import('@/libs/edgeTTS');
+      const controller = new AbortController();
+      const created = new EdgeSpeechTTS('wss').create(payload, controller.signal);
+      created.catch(() => {});
+      await vi.waitFor(() => expect(socket.send).toHaveBeenCalled());
+      controller.abort();
+      await expect(created).rejects.toMatchObject({ name: 'AbortError' });
+      expect(socket.close).toHaveBeenCalled();
+    });
   });
 
   test('captures word boundaries from audio.metadata frames', async () => {

@@ -68,16 +68,18 @@ describe('EdgeSpeechProvider', () => {
     expect(h.lastConstructedProtocol).toBe('https');
   });
 
-  test('synthesize always pins rate to 1.0 in the payload', async () => {
+  test('synthesize always pins rate to 1.0 and forwards AbortSignal', async () => {
     // The invariant that keeps cached audio rate-independent: the playback
     // rate is a playout concern (time-stretch / AVPlayer), never the provider's.
     const provider = await initializedProvider();
+    const { signal } = new AbortController();
     await provider.synthesize(
       { lang: 'en', text: 'hello world', voice: 'en-US-AriaNeural', pitch: 1.2 },
-      new AbortController().signal,
+      signal,
     );
     expect(h.createAudioData).toHaveBeenCalledWith(
       expect.objectContaining({ rate: 1.0, pitch: 1.2, text: 'hello world' }),
+      signal,
     );
   });
 
@@ -102,6 +104,20 @@ describe('EdgeSpeechProvider', () => {
         new AbortController().signal,
       ),
     ).rejects.toBeInstanceOf(SpeechSynthesisPermanentError);
+  });
+
+  test('propagates premature socket close as a transient error for retry', async () => {
+    const provider = await initializedProvider();
+    h.createAudioData.mockRejectedValue(new Error('WebSocket closed before audio completed.'));
+    const err = await provider
+      .synthesize(
+        { lang: 'en', text: 'hello', voice: 'en-US-AriaNeural', pitch: 1.0 },
+        new AbortController().signal,
+      )
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(SpeechSynthesisPermanentError);
+    expect((err as Error).message).toBe('WebSocket closed before audio completed.');
   });
 
   test('propagates transient errors unchanged for the client retry path', async () => {

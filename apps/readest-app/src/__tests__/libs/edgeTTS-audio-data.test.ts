@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 const fetchWithAuthMock = vi.fn();
 
@@ -13,12 +13,14 @@ vi.mock('@/services/environment', () => ({
 }));
 
 import {
+  EDGE_HTTP_TIMEOUT_MS,
   EdgeSpeechTTS,
   type EdgeTTSPayload,
   hashTTSPayload,
   serializeWordBoundaries,
   WORD_BOUNDARIES_HEADER,
 } from '@/libs/edgeTTS';
+import { TTSTransportTimeoutError } from '@/services/tts/transportGuard';
 
 const makePayload = (text: string): EdgeTTSPayload => ({
   lang: 'en',
@@ -119,6 +121,10 @@ describe('createAudioData', () => {
     expect(new Uint8Array(r1.data)).toEqual(new Uint8Array(r2.data));
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   test('a failed fetch is not cached; the next call retries', async () => {
     fetchWithAuthMock.mockImplementationOnce(async () => {
       throw new Error('network down');
@@ -128,6 +134,100 @@ describe('createAudioData', () => {
     await expect(tts.createAudioData(payload)).rejects.toThrow('network down');
     const { data } = await tts.createAudioData(payload);
     expect(data.byteLength).toBe(4);
+    expect(fetchWithAuthMock).toHaveBeenCalledTimes(2);
+  });
+
+  test('times out a hung HTTPS fallback request and does not poison cache', async () => {
+    vi.useFakeTimers();
+    let requestSignal: AbortSignal | undefined;
+    fetchWithAuthMock.mockImplementationOnce((_url: string, init: RequestInit) => {
+      requestSignal = init.signal ?? undefined;
+      return new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () =>
+          reject(new DOMException('Aborted', 'AbortError')),
+        );
+      });
+    });
+
+    const tts = new EdgeSpeechTTS('https');
+    const payload = makePayload('hung https fallback');
+    const pending = tts.createAudioData(payload);
+    pending.catch(() => {});
+
+    await vi.advanceTimersByTimeAsync(EDGE_HTTP_TIMEOUT_MS);
+    await expect(pending).rejects.toBeInstanceOf(TTSTransportTimeoutError);
+    expect(requestSignal?.aborted).toBe(true);
+
+    // Subsequent call succeeds (inflight & cache were not poisoned).
+    const { data } = await tts.createAudioData(payload);
+    expect(data.byteLength).toBe(4);
+    expect(fetchWithAuthMock).toHaveBeenCalledTimes(2);
+  });
+
+  test('cancelling one waiter on a shared inflight entry rejects it immediately while the other still receives audio', async () => {
+    let release!: () => void;
+    let transportSignal: AbortSignal | undefined;
+    fetchWithAuthMock.mockImplementationOnce(
+      (_url: string, init: RequestInit) =>
+        new Promise((resolve) => {
+          transportSignal = init.signal ?? undefined;
+          release = () => resolve(makeResponse());
+        }),
+    );
+
+    const tts = new EdgeSpeechTTS('https');
+    const payload = makePayload('shared inflight one aborts');
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = tts.createAudioData(payload, c1.signal);
+    const p2 = tts.createAudioData(payload, c2.signal);
+    p1.catch(() => {});
+
+    await Promise.resolve();
+    c1.abort();
+    await expect(p1).rejects.toMatchObject({ name: 'AbortError' });
+    // Underlying transport must stay alive for the remaining waiter.
+    expect(transportSignal?.aborted).toBe(false);
+
+    release();
+    const r2 = await p2;
+    expect(new Uint8Array(r2.data)).toEqual(new Uint8Array([1, 2, 3, 4]));
+    expect(fetchWithAuthMock).toHaveBeenCalledTimes(1);
+  });
+
+  test('aborts underlying HTTPS transport when all waiters on a shared inflight entry abort', async () => {
+    let transportSignal: AbortSignal | undefined;
+    fetchWithAuthMock.mockImplementationOnce(
+      (_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          transportSignal = init.signal ?? undefined;
+          init.signal?.addEventListener('abort', () =>
+            reject(new DOMException('Aborted', 'AbortError')),
+          );
+        }),
+    );
+
+    const tts = new EdgeSpeechTTS('https');
+    const payload = makePayload('shared inflight all abort');
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = tts.createAudioData(payload, c1.signal);
+    const p2 = tts.createAudioData(payload, c2.signal);
+    p1.catch(() => {});
+    p2.catch(() => {});
+
+    await Promise.resolve();
+    c1.abort();
+    await expect(p1).rejects.toMatchObject({ name: 'AbortError' });
+    expect(transportSignal?.aborted).toBe(false);
+
+    c2.abort();
+    await expect(p2).rejects.toMatchObject({ name: 'AbortError' });
+    expect(transportSignal?.aborted).toBe(true);
+
+    // Subsequent call starts a fresh fetch (inflight & cache were cleaned up).
+    const r3 = await tts.createAudioData(payload);
+    expect(r3.data.byteLength).toBe(4);
     expect(fetchWithAuthMock).toHaveBeenCalledTimes(2);
   });
 });

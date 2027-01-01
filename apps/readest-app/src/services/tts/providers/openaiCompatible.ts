@@ -10,6 +10,7 @@
 import type { TTSWordBoundary } from '@/libs/edgeTTS';
 import { getAIFetch } from '@/services/ai/utils/httpFetch';
 import type { CustomTTSService } from '@/types/customTTS';
+import { createTransportGuard } from '../transportGuard';
 import { MULTILINGUAL_LANG, type TTSVoice, type TTSVoicesGroup } from '../types';
 import {
   type SpeechProvider,
@@ -38,6 +39,10 @@ export const OPENAI_TTS_VOICES = [
 
 // How long a service gets to list its voices before the standard names stand in.
 const VOICE_LIST_TIMEOUT_MS = 5000;
+// Per-request timeout for custom BYOK synthesis headers and body decoding:
+// generous enough for slow self-hosted models and long sentences while still
+// bounding hung connections so BufferedTTSClient can retry.
+export const SYNTHESIS_TIMEOUT_MS = 45_000;
 
 // Xiaomi MiMo has no /audio/voices endpoint; its preset voices are fixed.
 // https://github.com/XiaomiMiMo/MiMo-Skills/tree/main/skills/mimo-v2-5-tts
@@ -715,30 +720,36 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
 
     for (const candidateKey of candidates) {
       if (signal.aborted) throw abortError();
-      // Follow the caller's signal only while the request is in flight: tauriFetch
-      // rejects unhandled when a finished request is aborted.
-      const controller = new AbortController();
-      const onAbort = () => controller.abort();
-      signal.addEventListener('abort', onAbort, { once: true });
+      // Guard headers and body decoding with a bounded timeout and caller
+      // cancellation. dispose() detaches the caller listener on completion so
+      // tauriFetch never sees a post-completion abort.
+      const guard = createTransportGuard({
+        signal,
+        timeoutMs: SYNTHESIS_TIMEOUT_MS,
+        timeoutMessage: `${service.name}: synthesis request timed out`,
+      });
       try {
-        const res = await getAIFetch()(targetUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...authHeadersForKey(service, candidateKey || undefined),
-            // Fish's own route names its model without the `fish-audio/` prefix.
-            ...(isFish && { model: service.model.replace(/^fish-audio\//, '') }),
-            ...(isVercelGateway && {
-              'ai-gateway-protocol-version': '0.0.1',
-              'ai-speech-model-specification-version': '4',
-              'ai-model-id': service.model,
-            }),
-          },
-          body: payload,
-          signal: controller.signal,
-        });
+        const res = await guard.race(
+          getAIFetch()(targetUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...authHeadersForKey(service, candidateKey || undefined),
+              // Fish's own route names its model without the `fish-audio/` prefix.
+              ...(isFish && { model: service.model.replace(/^fish-audio\//, '') }),
+              ...(isVercelGateway && {
+                'ai-gateway-protocol-version': '0.0.1',
+                'ai-speech-model-specification-version': '4',
+                'ai-model-id': service.model,
+              }),
+            },
+            body: payload,
+            signal: guard.signal,
+          }),
+        );
+        guard.touch();
         if (!res.ok) {
-          const detail = (await res.text().catch(() => '')).slice(0, 300);
+          const detail = (await guard.race(res.text()).catch(() => '')).slice(0, 300);
           const message = `${service.name}: HTTP ${res.status}${detail ? ` ${detail}` : ''}`;
           if (res.status === 429) {
             const retryMs = parseRetryAfterMs(res, detail);
@@ -766,16 +777,20 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           }
           throw new Error(message);
         }
-        if (isFish) return await decodeFishStream(res, sanitizedText);
-        if (isElevenLabs) return await decodeElevenLabs(res, sanitizedText);
-        const audio = isMiMo
-          ? await decodeMiMoAudio(res)
-          : isVercelGateway
-            ? await decodeVercelGatewayAudio(res)
-            : unwrapNestedWav(await res.arrayBuffer());
+        if (isFish) return await guard.race(decodeFishStream(res, sanitizedText));
+        if (isElevenLabs) return await guard.race(decodeElevenLabs(res, sanitizedText));
+        const audio = await guard.race(
+          isMiMo
+            ? decodeMiMoAudio(res)
+            : isVercelGateway
+              ? decodeVercelGatewayAudio(res)
+              : res.arrayBuffer().then(unwrapNestedWav),
+        );
         return { audio, boundaries: [] };
+      } catch (err) {
+        throw guard.normalizeError(err);
       } finally {
-        signal.removeEventListener('abort', onAbort);
+        guard.dispose();
       }
     }
 

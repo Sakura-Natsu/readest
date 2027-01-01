@@ -255,9 +255,9 @@ export class TTSDownloadManager {
     void this.processQueue();
   }
 
-  // Cancel an active download or drop a queued row. Aborting does not kill
-  // the sentence currently being synthesized (the provider ignores signals);
-  // the downloader unwinds at the next sentence boundary.
+  // Cancel an active download or drop a queued row. Aborting the controller
+  // cancels any in-flight synthesis request immediately and unwinds the
+  // downloader.
   cancelItem(id: string): void {
     this.#ensureLoaded();
     const item = useTTSDownloadStore.getState().items[id];
