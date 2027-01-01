@@ -19,7 +19,7 @@ vi.mock('@/utils/access', async (orig) => ({
   getSubscriptionPlan: m.getSubscriptionPlan,
 }));
 
-import { ReadestVoiceProvider } from '@/services/tts/providers/readest';
+import { fetchReadestVoicePreview, ReadestVoiceProvider } from '@/services/tts/providers/readest';
 import {
   SpeechSynthesisFatalError,
   SpeechSynthesisPermanentError,
@@ -821,5 +821,51 @@ describe('download jobs', () => {
     expect(windows).toHaveLength(2);
     const asked = m.fetchWithAuth.mock.calls.filter(([url]) => String(url).includes('/jobs'));
     expect(asked).toHaveLength(1);
+  });
+
+  it('normalizes spoken text, remaps boundaries, and sets cacheScope', async () => {
+    expect(provider.cacheScope(req('Hello.', 'en-US'))).toBe('');
+    expect(provider.cacheScope(req('dl. Pop', 'ro'))).toBe('spoken-1');
+
+    const promise = provider.synthesize(req('dl. Pop', 'ro'), new AbortController().signal);
+    await flush();
+    expect(windows).toHaveLength(1);
+    expect(windows[0]!.body.segments).toEqual([
+      { id: 's0', text: 'domnul Pop', voice: 'kokoro:af_heart' },
+    ]);
+    windows[0]!.send({
+      id: 's0',
+      audio: AUDIO_B64,
+      boundaries: [
+        { offset: 0, duration: 4_000_000, text: 'domnul' },
+        { offset: 4_000_000, duration: 3_000_000, text: 'Pop' },
+      ],
+    });
+    windows[0]!.send({ done: true, charged: 1 });
+    windows[0]!.end();
+
+    const result = await promise;
+    expect(result.boundaries).toEqual([
+      { offset: 0, duration: 4_000_000, text: 'dl.' },
+      { offset: 4_000_000, duration: 3_000_000, text: 'Pop' },
+    ]);
+  });
+
+  it('normalizes spoken text in fetchReadestVoicePreview', async () => {
+    const previewPromise = fetchReadestVoicePreview(
+      { text: 'dl. Pop', voice: 'kokoro:af_heart', lang: 'ro' },
+      new AbortController().signal,
+    );
+    await flush();
+    expect(windows).toHaveLength(1);
+    expect(windows[0]!.body.lane).toBe('preview');
+    expect(windows[0]!.body.segments).toEqual([
+      { id: 'preview', text: 'domnul Pop', voice: 'kokoro:af_heart' },
+    ]);
+    windows[0]!.send({ id: 'preview', audio: AUDIO_B64 });
+    windows[0]!.send({ done: true });
+    windows[0]!.end();
+    const audio = await previewPromise;
+    expect(audio.byteLength).toBeGreaterThan(0);
   });
 });

@@ -338,4 +338,97 @@ describe('OpenAICompatibleSpeechProvider', () => {
     services = [service({ model: 'tts-1', instructions: 'Whisper.', responseFormat: 'none' })];
     expect(scope()).not.toBe(instructions);
   });
+
+  it('appends spoken-1 to cacheScope only when spoken text normalization applies', () => {
+    const plainScope = provider.cacheScope({
+      lang: 'en',
+      text: 'Hello there.',
+      voice: 's1:nova',
+      pitch: 1,
+    });
+    const spokenScope = provider.cacheScope({
+      lang: 'ro',
+      text: 'dl. Pop',
+      voice: 's1:nova',
+      pitch: 1,
+    });
+    expect(JSON.parse(plainScope)).not.toContain('spoken-1');
+    expect(JSON.parse(spokenScope)).toContain('spoken-1');
+    expect(spokenScope).not.toBe(plainScope);
+  });
+
+  it('normalizes spoken text across OpenAI, MiMo, Vercel Gateway, and Fish payloads and remaps Fish boundaries', async () => {
+    // Standard OpenAI-compatible
+    fetchMock.mockResolvedValueOnce(audioResponse());
+    await provider.synthesize(
+      { lang: 'ro', text: 'dl. Pop', voice: 's1:nova', pitch: 1 },
+      new AbortController().signal,
+    );
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body).input).toBe('domnul Pop');
+
+    // MiMo
+    services = [
+      service({
+        id: 'mimo',
+        baseUrl: 'https://api.xiaomimimo.com/v1',
+        model: 'mimo-v2-tts',
+      }),
+    ];
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ choices: [{ message: { audio: { data: btoa('mp3') } } }] }),
+    );
+    await provider.synthesize(
+      { lang: 'ro', text: 'dl. Pop', voice: 'mimo:Mia', pitch: 1 },
+      new AbortController().signal,
+    );
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body).messages.at(-1).content).toBe('domnul Pop');
+
+    // Vercel AI Gateway
+    services = [
+      service({
+        id: 'vg',
+        baseUrl: 'https://ai-gateway.vercel.sh/v1',
+        model: 'openai/gpt-4o-mini-tts',
+      }),
+    ];
+    fetchMock.mockResolvedValueOnce(Response.json({ audio: btoa('mp3') }));
+    await provider.synthesize(
+      { lang: 'ro', text: 'dl. Pop', voice: 'vg:nova', pitch: 1 },
+      new AbortController().signal,
+    );
+    expect(JSON.parse(fetchMock.mock.calls[2]![1].body).text).toBe('domnul Pop');
+
+    // Fish Audio (with boundary remapping)
+    services = [
+      service({
+        id: 'fish',
+        baseUrl: 'https://api.fish.audio/v1',
+        model: 'fish-audio/s2.1-pro',
+      }),
+    ];
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        `data: ${JSON.stringify({
+          audio_base64: btoa('mp3'),
+          chunk_seq: 0,
+          alignment: {
+            segments: [
+              { text: 'domnul', start: 0, end: 0.4 },
+              { text: 'Pop', start: 0.4, end: 0.7 },
+            ],
+          },
+        })}\n\n`,
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      ),
+    );
+    const fishResult = await provider.synthesize(
+      { lang: 'ro', text: 'dl. Pop', voice: 'fish:voice-1', pitch: 1 },
+      new AbortController().signal,
+    );
+    expect(JSON.parse(fetchMock.mock.calls[3]![1].body).text).toBe('domnul Pop');
+    expect(fishResult.boundaries).toEqual([
+      { text: 'dl.', offset: 0, duration: 4_000_000 },
+      { text: 'Pop', offset: 4_000_000, duration: 3_000_000 },
+    ]);
+  });
 });

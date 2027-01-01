@@ -156,4 +156,46 @@ describe('ElevenLabs in Custom TTS', () => {
       'no audio',
     );
   });
+
+  it('passes req.lang to Intl.Segmenter and falls back when lang is invalid', async () => {
+    const RealSegmenter = Intl.Segmenter;
+    const locales: Array<string | undefined> = [];
+    const spy = vi.spyOn(Intl, 'Segmenter').mockImplementation(function (
+      this: Intl.Segmenter,
+      locale?: Intl.LocalesArgument,
+      options?: Intl.SegmenterOptions,
+    ) {
+      locales.push(typeof locale === 'string' ? locale : undefined);
+      return new RealSegmenter(locale, options);
+    } as unknown as typeof Intl.Segmenter);
+    try {
+      fetchMock.mockResolvedValueOnce(evenly('你好世界。'));
+      await provider.synthesize(req('你好世界。', 'zh-CN'), new AbortController().signal);
+      expect(locales).toEqual(['zh-CN']);
+
+      locales.length = 0;
+      fetchMock.mockResolvedValueOnce(evenly('Hello world.'));
+      const { boundaries } = await provider.synthesize(
+        req('Hello world.', 'not_a_valid_tag!!'),
+        new AbortController().signal,
+      );
+      expect(locales).toEqual(['not_a_valid_tag!!', undefined]);
+      expect(boundaries.map((b) => b.text)).toEqual(['Hello', 'world']);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('normalizes spoken text and remaps ElevenLabs word boundaries to source text', async () => {
+    fetchMock.mockResolvedValue(evenly('domnul Pop'));
+    const { boundaries } = await provider.synthesize(
+      req('dl. Pop', 'ro'),
+      new AbortController().signal,
+    );
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body).text).toBe('domnul Pop');
+    expect(boundaries).toEqual([
+      { text: 'dl.', offset: 0, duration: 6_000_000 },
+      { text: 'Pop', offset: 7_000_000, duration: 3_000_000 },
+    ]);
+  });
 });

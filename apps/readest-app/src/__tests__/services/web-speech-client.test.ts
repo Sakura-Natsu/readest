@@ -289,3 +289,112 @@ describe('WebSpeechClient characters’ voices', () => {
     expect(new Set(said.map(([name]) => name))).toEqual(new Set(['Aria']));
   });
 });
+
+describe('WebSpeechClient abort handling and voice ID parity', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  });
+
+  test('settles immediately on abort even when speechSynthesis.cancel() emits no events', async () => {
+    const cancel = vi.fn();
+    const utterances: SpeechSynthesisUtterance[] = [];
+    vi.stubGlobal('SpeechSynthesisUtterance', class {});
+    Object.defineProperty(window, 'speechSynthesis', {
+      value: {
+        getVoices: () => [makeVoice('Aria', 'en-US')],
+        cancel,
+        speak: (utterance: SpeechSynthesisUtterance) => {
+          utterances.push(utterance);
+          // Intentionally never fire onend or onerror.
+        },
+      },
+      configurable: true,
+    });
+
+    const client = new WebSpeechClient();
+    await client.init();
+    const ac = new AbortController();
+    const removeSpy = vi.spyOn(ac.signal, 'removeEventListener');
+    const ssml = '<speak version="1.0" xml:lang="en"><mark name="0"/>Hello world.</speak>';
+    const events: Array<{ code: string; message?: string }> = [];
+
+    const run = (async () => {
+      for await (const ev of client.speak(ssml, ac.signal)) {
+        events.push({ code: ev.code, message: ev.message });
+        if (ev.code === 'boundary') {
+          queueMicrotask(() => ac.abort());
+        }
+      }
+    })();
+
+    await run;
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([
+      { code: 'boundary', message: 'sentence 0/0' },
+      { code: 'error', message: 'Aborted' },
+    ]);
+    expect(utterances[0]?.onend).toBeNull();
+    expect(utterances[0]?.onerror).toBeNull();
+    expect(removeSpy).toHaveBeenCalledWith('abort', expect.any(Function));
+  });
+
+  test('does not speak when signal is already aborted', async () => {
+    const speak = vi.fn();
+    vi.stubGlobal('SpeechSynthesisUtterance', class {});
+    Object.defineProperty(window, 'speechSynthesis', {
+      value: {
+        getVoices: () => [makeVoice('Aria', 'en-US')],
+        cancel: vi.fn(),
+        speak,
+      },
+      configurable: true,
+    });
+
+    const client = new WebSpeechClient();
+    await client.init();
+    const ac = new AbortController();
+    ac.abort();
+    const ssml = '<speak version="1.0" xml:lang="en"><mark name="0"/>Hello.</speak>';
+    const events: Array<{ code: string; message?: string }> = [];
+    for await (const ev of client.speak(ssml, ac.signal)) {
+      events.push({ code: ev.code, message: ev.message });
+    }
+    expect(speak).not.toHaveBeenCalled();
+    expect(events).toEqual([{ code: 'error', message: 'Aborted' }]);
+  });
+
+  test('falls back to voice.name when voiceURI is empty in getVoices and speak', async () => {
+    const emptyUriVoice = {
+      name: 'System English',
+      lang: 'en-US',
+      voiceURI: '',
+      localService: true,
+      default: false,
+    } as SpeechSynthesisVoice;
+    vi.stubGlobal('SpeechSynthesisUtterance', class {});
+    Object.defineProperty(window, 'speechSynthesis', {
+      value: {
+        getVoices: () => [emptyUriVoice],
+        cancel: vi.fn(),
+        speak: (utterance: SpeechSynthesisUtterance) => {
+          utterance.onend?.({} as SpeechSynthesisEvent);
+        },
+      },
+      configurable: true,
+    });
+
+    const client = new WebSpeechClient();
+    await client.init();
+
+    const groups = await client.getVoices('en-US');
+    expect(groups[0]!.voices).toEqual([
+      { id: 'System English', name: 'System English', lang: 'en-US', disabled: false },
+    ]);
+    expect(await client.getWebSpeechVoiceFromLang('en-US')).toBe(emptyUriVoice);
+
+    const ssml = '<speak version="1.0" xml:lang="en"><mark name="0"/>Hello.</speak>';
+    for await (const _ of client.speak(ssml, new AbortController().signal));
+    expect(client.getVoiceId()).toBe('System English');
+  });
+});

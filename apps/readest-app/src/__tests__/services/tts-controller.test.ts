@@ -82,6 +82,7 @@ vi.mock('@/utils/node', () => ({
 vi.mock('@/utils/lang', () => ({
   isValidLang: vi.fn(() => true),
   isCJKLang: vi.fn(() => false),
+  speechLangCode: vi.fn((lang: string) => lang.toLowerCase().split(/[-_]/)[0] || ''),
 }));
 
 vi.mock('foliate-js/tts.js', () => ({
@@ -676,6 +677,55 @@ describe('TTSController', () => {
       await controller.init();
       await controller.setLang('zh');
       expect(controller.ttsLang).toBe('zh');
+    });
+
+    test('falls back to ttsNativeClient before ttsWebClient when Edge is unavailable and syncs ttsRate', async () => {
+      const androidService = createMockAppService(true);
+      const c = new TTSController(androidService, mockView);
+      vi.mocked(c.ttsEdgeClient.init).mockResolvedValue(false);
+      await c.init();
+      c.ttsEdgeClient.initialized = false;
+      c.ttsNativeClient!.initialized = true;
+      c.ttsWebClient.initialized = true;
+      c.ttsReadestClient.initialized = true;
+      c.ttsReadestVoices = [{ id: 'kokoro:af_heart', name: 'Heart', lang: 'en-US' }];
+      c.ttsClient = c.ttsReadestClient;
+      c.ttsRate = 1.6;
+      vi.mocked(c.ttsNativeClient!.setRate).mockClear();
+
+      await c.setLang('ja');
+
+      expect(c.ttsClient).toBe(c.ttsNativeClient);
+      expect(c.ttsNativeClient!.setRate).toHaveBeenCalledWith(1.6);
+    });
+
+    test('syncs ttsRate when switching to a language-preferred client', async () => {
+      await controller.init();
+      controller.ttsRate = 1.75;
+      controller.ttsClient = controller.ttsEdgeClient;
+      vi.mocked(TTSUtils.getPreferredClientForLang).mockReturnValueOnce(
+        controller.ttsWebClient.name,
+      );
+      vi.mocked(controller.ttsWebClient.setRate).mockClear();
+
+      await controller.setLang('fr');
+
+      expect(controller.ttsClient).toBe(controller.ttsWebClient);
+      expect(controller.ttsWebClient.setRate).toHaveBeenCalledWith(1.75);
+    });
+
+    test('replaces every <break/> tag during SSML preprocessing', async () => {
+      await controller.init();
+      vi.mocked(controller.ttsClient.speak).mockClear();
+
+      await controller.speak('<speak><mark name="0"/>First<break/>second<break/>third</speak>');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const spokenSSML = vi
+        .mocked(controller.ttsClient.speak)
+        .mock.calls.find(([, , preload]) => !preload)?.[0];
+      expect(spokenSSML).toBe('<speak><mark name="0"/>First second third</speak>');
+      await controller.stop();
     });
   });
 
