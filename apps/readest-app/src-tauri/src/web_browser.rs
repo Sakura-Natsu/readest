@@ -58,6 +58,61 @@ pub struct WebBrowserResult {
 
 pub const SENTINEL_HOST: &str = "readest-browser.invalid";
 
+const ALLOWED_WEBVIEW_SCHEMES: &[&str] = &["http", "https", "about", "blob", "data"];
+const ALLOWED_EXTERNAL_SCHEMES: &[&str] = &["mailto"];
+const MAX_CONFIRM_URL_CHARS: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavigationAction {
+    AllowInWebview,
+    OpenExternal,
+    Block,
+}
+
+/// Classify a navigation URL in the in-app browser into webview navigation,
+/// allowlisted external handoff, or block.
+///
+/// Only `http`, `https`, `about`, `blob`, and `data` may load inside the
+/// webview; only schemes in `ALLOWED_EXTERNAL_SCHEMES` may be handed to the
+/// OS URL opener (after user confirmation); sentinel host URLs and all other
+/// schemes (`file`, `smb`, `javascript`, custom OS handlers, etc.) are blocked.
+pub fn classify_navigation_url(url: &Url) -> NavigationAction {
+    if url.host_str() == Some(SENTINEL_HOST) {
+        return NavigationAction::Block;
+    }
+    let scheme = url.scheme();
+    if ALLOWED_WEBVIEW_SCHEMES.contains(&scheme) {
+        NavigationAction::AllowInWebview
+    } else if ALLOWED_EXTERNAL_SCHEMES.contains(&scheme) {
+        NavigationAction::OpenExternal
+    } else {
+        NavigationAction::Block
+    }
+}
+
+/// Whether a `window.open` / `target="_blank"` URL may navigate the in-app
+/// browser window. Only `http` and `https` URLs with a non-sentinel host are
+/// allowed.
+pub fn is_allowed_new_window_url(url: &Url) -> bool {
+    url.host_str() != Some(SENTINEL_HOST)
+        && matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+}
+
+/// Confirmation prompt shown before handing an allowlisted external URI
+/// (such as `mailto:`) to the OS opener.
+pub fn external_link_confirmation_message(url: &Url) -> String {
+    let scheme = url.scheme();
+    let raw = url.as_str();
+    let display_url = if raw.chars().count() > MAX_CONFIRM_URL_CHARS {
+        let truncated: String = raw.chars().take(MAX_CONFIRM_URL_CHARS).collect();
+        format!("{truncated}…")
+    } else {
+        raw.to_string()
+    };
+    format!("This page wants to open an external \"{scheme}\" link:\n\n{display_url}")
+}
+
 #[derive(Debug, PartialEq)]
 pub enum SentinelAction {
     Open(String),
@@ -291,6 +346,8 @@ use tauri::{
     AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 #[cfg(desktop)]
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+#[cfg(desktop)]
 use tauri_plugin_opener::OpenerExt;
 
 #[cfg(desktop)]
@@ -401,17 +458,34 @@ pub async fn open_web_browser<R: tauri::Runtime>(
                 }
                 return false;
             }
-            if url.host_str() == Some(SENTINEL_HOST) { return false; }
-            match url.scheme() {
-                "http" | "https" | "about" | "blob" | "data" => true,
-                _ => {
-                    let _ = nav_app.opener().open_url(url.to_string(), None::<&str>);
+            match classify_navigation_url(url) {
+                NavigationAction::AllowInWebview => true,
+                NavigationAction::OpenExternal => {
+                    let dialog_app = nav_app.clone();
+                    let url_str = url.to_string();
+                    let message = external_link_confirmation_message(url);
+                    nav_app
+                        .dialog()
+                        .message(message)
+                        .title("Open external link?")
+                        .kind(MessageDialogKind::Warning)
+                        .buttons(MessageDialogButtons::OkCancel)
+                        .show(move |confirmed| {
+                            if confirmed {
+                                let _ = dialog_app.opener().open_url(url_str, None::<&str>);
+                            }
+                        });
                     false
                 }
+                NavigationAction::Block => false,
             }
         })
         .on_new_window(move |url, _features| {
-            // target=_blank / window.open: keep the user in this window.
+            // target=_blank / window.open: keep the user in this window,
+            // allowing only http(s) destinations.
+            if !is_allowed_new_window_url(&url) {
+                return NewWindowResponse::Deny;
+            }
             if let Some(window) = new_window_app.get_webview_window(&new_window_label) {
                 tauri::async_runtime::spawn(async move {
                     let _ = window.navigate(url);
@@ -710,6 +784,102 @@ mod tests {
     fn parse_browsable_url_adds_https_when_scheme_is_missing() {
         let url = parse_browsable_url("calibre.example.com/opds").unwrap();
         assert_eq!(url.as_str(), "https://calibre.example.com/opds");
+    }
+
+    #[test]
+    fn classify_navigation_url_allows_web_schemes_and_blocks_arbitrary_schemes() {
+        for allowed in [
+            "http://example.com/books",
+            "https://example.com/books",
+            "HTTPS://EXAMPLE.COM/mixed-case",
+            "about:blank",
+            "blob:https://example.com/1234",
+            "data:text/html,<h1>Hi</h1>",
+        ] {
+            let url = Url::parse(allowed).unwrap();
+            assert_eq!(
+                classify_navigation_url(&url),
+                NavigationAction::AllowInWebview,
+                "expected webview allow for {allowed}"
+            );
+        }
+
+        for external in ["mailto:reader@example.com", "MAILTO:Reader@Example.com"] {
+            let url = Url::parse(external).unwrap();
+            assert_eq!(
+                classify_navigation_url(&url),
+                NavigationAction::OpenExternal,
+                "expected allowlisted external handoff for {external}"
+            );
+        }
+
+        for blocked in [
+            "https://readest-browser.invalid/close",
+            "https://readest-browser.invalid/open/abc123",
+            "https://readest-browser.invalid/unknown",
+            "file:///etc/passwd",
+            "smb://192.168.1.10/share/book.epub",
+            "javascript:alert(1)",
+            "ftp://example.com/book.epub",
+            "ms-msdt:/id%20PCWDiagnostic",
+            "readest-test-scheme://example",
+            "READEST-TEST-SCHEME://UPPER",
+        ] {
+            let url = Url::parse(blocked).unwrap();
+            assert_eq!(
+                classify_navigation_url(&url),
+                NavigationAction::Block,
+                "expected block for {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_allowed_new_window_url_permits_only_http_and_https() {
+        for allowed in [
+            "http://example.com/page",
+            "https://example.com/page",
+            "HTTPS://example.com/page",
+        ] {
+            let url = Url::parse(allowed).unwrap();
+            assert!(
+                is_allowed_new_window_url(&url),
+                "expected new-window allow for {allowed}"
+            );
+        }
+
+        for blocked in [
+            "https://readest-browser.invalid/close",
+            "about:blank",
+            "blob:https://example.com/1234",
+            "data:text/html,hi",
+            "mailto:reader@example.com",
+            "file:///etc/passwd",
+            "smb://192.168.1.10/share",
+            "javascript:alert(1)",
+            "readest-test-scheme://example",
+        ] {
+            let url = Url::parse(blocked).unwrap();
+            assert!(
+                !is_allowed_new_window_url(&url),
+                "expected new-window block for {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_link_confirmation_message_includes_scheme_and_truncates_long_urls() {
+        let short = Url::parse("mailto:reader@example.com").unwrap();
+        let msg = external_link_confirmation_message(&short);
+        assert!(msg.contains("\"mailto\""));
+        assert!(msg.contains("mailto:reader@example.com"));
+
+        let long_target = format!("mailto:{}@example.com", "a".repeat(250));
+        let long = Url::parse(&long_target).unwrap();
+        let long_msg = external_link_confirmation_message(&long);
+        assert!(long_msg.contains("\"mailto\""));
+        assert!(long_msg.ends_with('…'));
+        assert!(long_msg.len() < long_target.len() + 80);
     }
 
     #[test]

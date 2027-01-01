@@ -1,6 +1,7 @@
 package com.readest.native_bridge
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -96,6 +97,9 @@ class WebBrowserController(
         private const val MENU_COPY_LINK = 3
         private const val MENU_SIGN_OUT = 4
         private const val MENU_CLIP_PAGE = 5
+        private val ALLOWED_WEBVIEW_SCHEMES = setOf("http", "https", "about", "blob", "data")
+        private val ALLOWED_EXTERNAL_SCHEMES = setOf("mailto")
+        private const val MAX_CONFIRM_URL_CHARS = 200
     }
 
     private val activityRef = WeakReference(activity)
@@ -308,7 +312,12 @@ class WebBrowserController(
             when (item.itemId) {
                 MENU_CLIP_PAGE -> capturePage(wv)
                 MENU_FORWARD -> wv.goForward()
-                MENU_OPEN_EXTERNAL -> wv.url?.let { openExternal(act, it) }
+                MENU_OPEN_EXTERNAL -> wv.url?.let { currentUrl ->
+                    val scheme = Uri.parse(currentUrl).scheme?.lowercase()
+                    if (scheme == "http" || scheme == "https") {
+                        openExternal(act, currentUrl)
+                    }
+                }
                 MENU_COPY_LINK -> wv.url?.let {
                     val clipboard = act.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     clipboard.setPrimaryClip(ClipData.newPlainText("url", it))
@@ -318,6 +327,23 @@ class WebBrowserController(
             true
         }
         popup.show()
+    }
+
+    private fun confirmOpenExternal(act: Activity, scheme: String, url: String) {
+        if (finished || act.isFinishing || act.isDestroyed) return
+        val displayUrl = if (url.length > MAX_CONFIRM_URL_CHARS) {
+            url.take(MAX_CONFIRM_URL_CHARS) + "\u2026"
+        } else {
+            url
+        }
+        AlertDialog.Builder(act)
+            .setTitle("Open external link?")
+            .setMessage("This page wants to open an external \"$scheme\" link:\n\n$displayUrl")
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                openExternal(act, url)
+            }
+            .show()
     }
 
     private fun openExternal(act: Activity, url: String) {
@@ -445,9 +471,11 @@ class WebBrowserController(
                     }
                     return true
                 }
-                val scheme = request.url.scheme?.lowercase() ?: return false
-                if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "blob" || scheme == "data") return false
-                openExternal(act, request.url.toString())
+                val scheme = request.url.scheme?.lowercase() ?: return true
+                if (scheme in ALLOWED_WEBVIEW_SCHEMES) return false
+                if (scheme in ALLOWED_EXTERNAL_SCHEMES) {
+                    confirmOpenExternal(act, scheme, request.url.toString())
+                }
                 return true
             }
 
@@ -485,7 +513,10 @@ class WebBrowserController(
                 val temp = WebView(act)
                 temp.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest): Boolean {
-                        view.loadUrl(request.url.toString())
+                        val scheme = request.url.scheme?.lowercase()
+                        if (request.url.host != "readest-browser.invalid" && (scheme == "http" || scheme == "https")) {
+                            view.loadUrl(request.url.toString())
+                        }
                         mainHandler.post { temp.destroy() }
                         return true
                     }
