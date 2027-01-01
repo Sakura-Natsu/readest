@@ -7,7 +7,6 @@ import { type as osType, arch as osArch } from '@tauri-apps/plugin-os';
 import { check, Update } from '@tauri-apps/plugin-updater';
 import { relaunch, exit } from '@tauri-apps/plugin-process';
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
-import { Command } from '@tauri-apps/plugin-shell';
 import { invoke } from '@tauri-apps/api/core';
 import { desktopDir } from '@tauri-apps/api/path';
 import { isTauriAppPlatform } from '@/services/environment';
@@ -234,6 +233,7 @@ export const UpdaterContent = ({
           OS_ARCH === 'x86_64' ? 'windows-x86_64-portable' : 'windows-aarch64-portable';
         const arch = OS_ARCH === 'x86_64' ? 'x64' : 'arm64';
         const downloadUrl = data.platforms[platformKey]?.url as string;
+        const signature = data.platforms[platformKey]?.signature as string | undefined;
         const execDir = await invoke<string>('get_executable_dir');
         const exeFileName = `Readest_${data.version}_${arch}-portable.exe`;
         const exeFilePath = await join(execDir, exeFileName);
@@ -243,18 +243,16 @@ export const UpdaterContent = ({
           date: data.pub_date,
           body: data.notes,
           downloadAndInstall: async (onEvent) => {
-            await downloadWithProgress(downloadUrl, exeFilePath, onEvent);
-            try {
-              console.log('Launching new executable:', exeFilePath);
-              const command = Command.create('start-readest', ['/C', 'start', '', exeFilePath]);
-              await command.spawn();
-              console.log('New executable launched, exiting current app...');
-              setTimeout(async () => {
-                await exit(0);
-              }, 500);
-            } catch (error) {
-              console.error('Failed to launch new executable:', error);
+            if (!signature) {
+              throw new Error('Missing update signature');
             }
+            await downloadWithProgress(downloadUrl, exeFilePath, onEvent);
+            console.log('Launching verified executable:', exeFilePath);
+            await invoke('launch_verified_update', { path: exeFilePath, signature });
+            console.log('New executable launched, exiting current app...');
+            setTimeout(async () => {
+              await exit(0);
+            }, 500);
           },
         } as GenericUpdate);
       }
@@ -270,6 +268,7 @@ export const UpdaterContent = ({
           OS_ARCH === 'x86_64' ? 'linux-x86_64-appimage' : 'linux-aarch64-appimage';
         const arch = OS_ARCH === 'x86_64' ? 'x86_64' : 'aarch64';
         const downloadUrl = data.platforms[platformKey]?.url as string;
+        const signature = data.platforms[platformKey]?.signature as string | undefined;
         const appImageFileName = `Readest_${data.version}_${arch}.AppImage`;
         const appImageFilePath = await join(await desktopDir(), appImageFileName);
         setUpdate({
@@ -278,24 +277,16 @@ export const UpdaterContent = ({
           date: data.pub_date,
           body: data.notes,
           downloadAndInstall: async (onEvent) => {
-            await downloadWithProgress(downloadUrl, appImageFilePath, onEvent);
-            try {
-              // Make the AppImage executable
-              const chmodCommand = Command.create('chmod-appimage', ['+x', appImageFilePath]);
-              await chmodCommand.execute();
-              console.log('AppImage made executable:', appImageFilePath);
-
-              // Launch the new AppImage
-              console.log('Launching new AppImage:', appImageFilePath);
-              const launchCommand = Command.create('launch-appimage', [appImageFilePath]);
-              await launchCommand.spawn();
-              console.log('New AppImage launched, exiting current app...');
-              setTimeout(async () => {
-                await exit(0);
-              }, 500);
-            } catch (error) {
-              console.error('Failed to launch new AppImage:', error);
+            if (!signature) {
+              throw new Error('Missing update signature');
             }
+            await downloadWithProgress(downloadUrl, appImageFilePath, onEvent);
+            console.log('Launching verified AppImage:', appImageFilePath);
+            await invoke('launch_verified_update', { path: appImageFilePath, signature });
+            console.log('New AppImage launched, exiting current app...');
+            setTimeout(async () => {
+              await exit(0);
+            }, 500);
           },
         } as GenericUpdate);
       }
@@ -358,18 +349,9 @@ export const UpdaterContent = ({
         if (n.platformKey.startsWith('android')) {
           const res = await installPackage({ path: filePath });
           if (!res.success) console.error('Failed to install APK:', res.error);
-        } else if (n.platformKey.includes('appimage')) {
-          const chmod = Command.create('chmod-appimage', ['+x', filePath]);
-          await chmod.execute();
-          const launch = Command.create('launch-appimage', [filePath]);
-          await launch.spawn();
-          setTimeout(async () => {
-            await exit(0);
-          }, 500);
         } else {
-          // windows portable
-          const command = Command.create('start-readest', ['/C', 'start', '', filePath]);
-          await command.spawn();
+          // Linux AppImage or Windows portable
+          await invoke('launch_verified_update', { path: filePath, signature: n.signature });
           setTimeout(async () => {
             await exit(0);
           }, 500);

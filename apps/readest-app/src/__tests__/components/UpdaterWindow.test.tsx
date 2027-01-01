@@ -6,6 +6,8 @@
  * place. These tests cover the "Show original" toggle that lets the reader flip
  * the auto-translated changelog back to the source English text (and back).
  */
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent, waitFor, act } from '@testing-library/react';
 import type { ReactNode } from 'react';
@@ -19,6 +21,8 @@ const { mockInstallNightlyUpdate } = vi.hoisted(() => ({
 let mockLocale = 'en';
 let mockOS = 'macos';
 let mockArch = 'aarch64';
+let mockIsPortableApp = false;
+let mockIsAppImage = false;
 const mockTranslate = vi.fn(async (input: string[]) => input.map((s) => `[zh] ${s}`));
 
 vi.mock('@/utils/misc', () => ({
@@ -52,6 +56,8 @@ vi.mock('@/context/EnvContext', () => ({
       isIOSApp: false,
       isMacOSApp: false,
       isAndroidApp: mockOS === 'android',
+      isPortableApp: mockIsPortableApp,
+      isAppImage: mockIsAppImage,
       resolveFilePath: async (name: string) => `/cache/${name}`,
     },
   }),
@@ -103,8 +109,9 @@ vi.mock('@/components/Link', () => ({ default: () => null }));
 
 import { setUpdaterWindowVisible, UpdaterContent, UpdaterWindow } from '@/components/UpdaterWindow';
 import { tauriDownload } from '@/utils/transfer';
-import { installPackage } from '@/utils/bridge';
+import { installPackage, verifyUpdateSignature } from '@/utils/bridge';
 import { invoke } from '@tauri-apps/api/core';
+import { desktopDir, join } from '@tauri-apps/api/path';
 import { Command } from '@tauri-apps/plugin-shell';
 
 const RELEASE_NOTES = {
@@ -117,8 +124,15 @@ beforeEach(() => {
   mockLocale = 'en';
   mockOS = 'macos';
   mockArch = 'aarch64';
+  mockIsPortableApp = false;
+  mockIsAppImage = false;
   vi.mocked(tauriDownload).mockReset();
   vi.mocked(installPackage).mockReset();
+  vi.mocked(verifyUpdateSignature).mockReset();
+  vi.mocked(invoke).mockReset();
+  vi.mocked(desktopDir).mockReset();
+  vi.mocked(join).mockReset();
+  vi.mocked(Command.create).mockReset();
   mockTranslate.mockClear();
   mockInstallNightlyUpdate.mockReset();
   window.fetch = vi.fn(async () => ({
@@ -424,5 +438,160 @@ describe('UpdaterContent — download readout', () => {
     await report(20);
     expect(shownValue()).toBe('20');
     expect(screen.getByText('Downloading 20 MB of 100 MB')).toBeTruthy();
+  });
+});
+
+describe('UpdaterContent — verified update launch', () => {
+  it('launches stable Windows portable updates via launch_verified_update with signature', async () => {
+    mockOS = 'windows';
+    mockArch = 'x86_64';
+    mockIsPortableApp = true;
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === 'get_executable_dir') return 'C:\\Readest';
+      return undefined;
+    });
+    vi.mocked(join).mockImplementation(async (...parts) => parts.join('\\'));
+    vi.mocked(tauriDownload).mockResolvedValueOnce({});
+    vi.mocked(window.fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        version: '0.11.20',
+        platforms: {
+          'windows-x86_64-portable': {
+            url: 'https://example.com/Readest_0.11.20_x64-portable.exe',
+            signature: 'portable-sig',
+          },
+        },
+      }),
+    } as Response);
+
+    render(<UpdaterContent latestVersion='0.11.20' />);
+    const button = await screen.findByRole('button', { name: 'DOWNLOAD & INSTALL' });
+    await waitFor(() => expect(button.className).not.toContain('btn-disabled'));
+    fireEvent.click(button);
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('launch_verified_update', {
+        path: 'C:\\Readest\\Readest_0.11.20_x64-portable.exe',
+        signature: 'portable-sig',
+      }),
+    );
+    expect(Command.create).not.toHaveBeenCalled();
+  });
+
+  it('launches stable Linux AppImage updates via launch_verified_update with signature', async () => {
+    mockOS = 'linux';
+    mockArch = 'x86_64';
+    mockIsAppImage = true;
+    vi.mocked(desktopDir).mockResolvedValueOnce('/home/user/Desktop');
+    vi.mocked(join).mockImplementation(async (...parts) => parts.join('/'));
+    vi.mocked(tauriDownload).mockResolvedValueOnce({});
+    vi.mocked(invoke).mockResolvedValueOnce(undefined);
+    vi.mocked(window.fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        version: '0.11.20',
+        platforms: {
+          'linux-x86_64-appimage': {
+            url: 'https://example.com/Readest_0.11.20_x86_64.AppImage',
+            signature: 'appimage-sig',
+          },
+        },
+      }),
+    } as Response);
+
+    render(<UpdaterContent latestVersion='0.11.20' />);
+    const button = await screen.findByRole('button', { name: 'DOWNLOAD & INSTALL' });
+    await waitFor(() => expect(button.className).not.toContain('btn-disabled'));
+    fireEvent.click(button);
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('launch_verified_update', {
+        path: '/home/user/Desktop/Readest_0.11.20_x86_64.AppImage',
+        signature: 'appimage-sig',
+      }),
+    );
+    expect(Command.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects stable portable updates when the manifest omits a signature', async () => {
+    mockOS = 'windows';
+    mockArch = 'x86_64';
+    mockIsPortableApp = true;
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === 'get_executable_dir') return 'C:\\Readest';
+      return undefined;
+    });
+    vi.mocked(join).mockImplementation(async (...parts) => parts.join('\\'));
+    vi.mocked(window.fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        version: '0.11.20',
+        platforms: {
+          'windows-x86_64-portable': {
+            url: 'https://example.com/Readest_0.11.20_x64-portable.exe',
+          },
+        },
+      }),
+    } as Response);
+
+    render(<UpdaterContent latestVersion='0.11.20' />);
+    const button = await screen.findByRole('button', { name: 'DOWNLOAD & INSTALL' });
+    await waitFor(() => expect(button.className).not.toContain('btn-disabled'));
+    fireEvent.click(button);
+
+    expect(await screen.findByText('Failed to download and install update')).toBeTruthy();
+    expect(tauriDownload).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalledWith('launch_verified_update', expect.anything());
+    expect(Command.create).not.toHaveBeenCalled();
+  });
+
+  it('launches nightly AppImage updates via launch_verified_update without shell spawn', async () => {
+    vi.mocked(tauriDownload).mockResolvedValueOnce({});
+    vi.mocked(verifyUpdateSignature).mockResolvedValueOnce(true);
+    vi.mocked(invoke).mockResolvedValueOnce(undefined);
+
+    render(
+      <UpdaterContent
+        latestVersion='0.11.20-2026070806'
+        nightlyUpdate={{
+          endpoint: 'https://example.com/nightly.json',
+          version: '0.11.20-2026070806',
+          platformKey: 'linux-x86_64-appimage',
+          url: 'https://example.com/Readest_0.11.20-2026070806_x86_64.AppImage',
+          signature: 'nightly-appimage-sig',
+        }}
+      />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'DOWNLOAD & INSTALL' }));
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('launch_verified_update', {
+        path: '/cache/Readest_0.11.20-2026070806_x86_64.AppImage',
+        signature: 'nightly-appimage-sig',
+      }),
+    );
+    expect(Command.create).not.toHaveBeenCalled();
+  });
+
+  it('removes shell:allow-spawn updater commands from capabilities/default.json', () => {
+    const defaultCapability = JSON.parse(
+      readFileSync(resolve(process.cwd(), 'src-tauri/capabilities/default.json'), 'utf-8'),
+    ) as {
+      permissions: Array<string | { identifier: string; allow?: Array<{ name?: string }> }>;
+    };
+
+    const spawnEntries = defaultCapability.permissions.filter(
+      (entry): entry is { identifier: string; allow?: Array<{ name?: string }> } =>
+        typeof entry === 'object' && entry.identifier === 'shell:allow-spawn',
+    );
+    const spawnNames = spawnEntries.flatMap((entry) =>
+      (entry.allow ?? []).map((item) => item.name),
+    );
+    expect(spawnEntries).toEqual([]);
+    expect(spawnNames).not.toContain('start-readest');
+    expect(spawnNames).not.toContain('chmod-appimage');
+    expect(spawnNames).not.toContain('launch-appimage');
   });
 });
