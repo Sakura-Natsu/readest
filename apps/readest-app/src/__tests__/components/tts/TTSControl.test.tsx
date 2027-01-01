@@ -345,4 +345,38 @@ describe('TTSControl', () => {
       vi.useRealTimers();
     }
   });
+
+  test('waits for the back-to-location exit transition before notifying onIdle', () => {
+    vi.useFakeTimers();
+    try {
+      const onIdle = vi.fn();
+      Object.assign(ttsState, {
+        isTTSActive: true,
+        showIndicator: true,
+        showBackToCurrentTTSLocation: true,
+      });
+      const { rerender } = render(
+        <TTSControl bookKey='b1' gridInsets={gridInsets} onIdle={onIdle} />,
+      );
+      expect(screen.getByText('Back to Read Aloud')).toBeTruthy();
+      expect(onIdle).not.toHaveBeenCalled();
+
+      // TTS stops: back button begins its 300ms fade-out transition.
+      Object.assign(ttsState, {
+        isTTSActive: false,
+        showIndicator: false,
+        showBackToCurrentTTSLocation: false,
+      });
+      rerender(<TTSControl bookKey='b1' gridInsets={gridInsets} onIdle={onIdle} />);
+      expect(onIdle).not.toHaveBeenCalled();
+
+      act(() => vi.advanceTimersByTime(200));
+      expect(onIdle).not.toHaveBeenCalled();
+
+      act(() => vi.advanceTimersByTime(150));
+      expect(onIdle).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

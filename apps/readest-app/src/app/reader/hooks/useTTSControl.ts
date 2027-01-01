@@ -59,10 +59,29 @@ import {
   isPassingNarrationProblem,
 } from '../utils/narrationProblem';
 
+export interface TTSSpeakDetail {
+  bookKey: string;
+  range?: Range | null;
+  index?: number | null;
+  oneTime?: boolean;
+}
+
 interface UseTTSControlProps {
   bookKey: string;
   onRequestHidePanel?: () => void;
+  initialSpeakDetail?: TTSSpeakDetail | null;
+  onConsumePendingStart?: () => void;
 }
+
+const hasAdoptableSession = (bookKey: string): boolean => {
+  const bookHash = getBookHashFromKey(bookKey);
+  const session = ttsSessionManager.getSessionByHash(bookHash);
+  const sessionController = asTTSController(session?.controller);
+  if (!sessionController || sessionController.terminated) return false;
+  const bookKeys = useReaderStore.getState().bookKeys ?? [];
+  const primaryKey = bookKeys.find((k) => getBookHashFromKey(k) === bookHash);
+  return primaryKey === bookKey;
+};
 
 // How often to re-check whether the voice has read past the visible page while
 // one sentence is sounding. Fine enough that the turn is not noticeably late,
@@ -86,7 +105,12 @@ const TTS_BUFFERING_POLL_MS = 400;
 // open beside the page, so the page keeps up with the voice (#7663).
 const isTypingNote = () => !!document.activeElement?.hasAttribute('data-note-editor');
 
-export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProps) => {
+export const useTTSControl = ({
+  bookKey,
+  onRequestHidePanel,
+  initialSpeakDetail,
+  onConsumePendingStart,
+}: UseTTSControlProps) => {
   const _ = useTranslation();
   const { appService, envConfig } = useEnv();
   const { user } = useAuth();
@@ -143,6 +167,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
   const playbackStateRef = useRef<'playing' | 'paused' | 'stopped'>('stopped');
   const [ttsController, setTtsController] = useState<TTSController | null>(null);
   const [ttsClientsInited, setTtsClientsInitialized] = useState(false);
+  const [isAdopting, setIsAdopting] = useState(() => hasAdoptableSession(bookKey));
+  const lastConsumedSpeakDetailRef = useRef<TTSSpeakDetail | null>(null);
   // Whether the transport steps by recording time and audiobook chapter
   // (paired audiobook) rather than by sentence and paragraph. State, not a
   // per-render read of the controller: an adopted session flips
@@ -314,6 +340,17 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Replay a pending tts-speak payload captured by the lazy activation shell
+  // while the TTSControl chunk was loading. Runs after the eventDispatcher
+  // listeners above are registered and guards against duplicate replay.
+  useEffect(() => {
+    if (!initialSpeakDetail || lastConsumedSpeakDetailRef.current === initialSpeakDetail) return;
+    lastConsumedSpeakDetailRef.current = initialSpeakDetail;
+    onConsumePendingStart?.();
+    void handleTTSSpeak(new CustomEvent('tts-speak', { detail: initialSpeakDetail }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialSpeakDetail]);
+
   // Manager-driven stops (sleep timer, end of book, headless error, replaced
   // by another book) must reconcile this reader's UI when it is mounted.
   useEffect(() => {
@@ -368,13 +405,23 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     // TTS only: the reader adopts a live session by attaching its own view to
     // the controller, which no other playback source has.
     const sessionController = asTTSController(session?.controller);
-    if (!sessionController || sessionController.terminated) return;
-    if (ttsControllerRef.current === sessionController) return;
-    const primaryKey = useReaderStore
-      .getState()
-      .bookKeys.find((k) => getBookHashFromKey(k) === bookHash);
-    if (primaryKey !== bookKey) return;
+    if (!sessionController || sessionController.terminated) {
+      setIsAdopting(false);
+      return;
+    }
+    if (ttsControllerRef.current === sessionController) {
+      setIsAdopting(false);
+      return;
+    }
+    const primaryKey = (useReaderStore.getState().bookKeys ?? []).find(
+      (k) => getBookHashFromKey(k) === bookHash,
+    );
+    if (primaryKey !== bookKey) {
+      setIsAdopting(false);
+      return;
+    }
 
+    setIsAdopting(true);
     let cancelled = false;
     const tryAdopt = async (): Promise<boolean> => {
       if (cancelled || isStartingTTSRef.current) return false;
@@ -454,11 +501,17 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
 
     const interval = setInterval(() => {
       void tryAdopt().then((done) => {
-        if (done) clearInterval(interval);
+        if (done) {
+          clearInterval(interval);
+          if (!cancelled) setIsAdopting(false);
+        }
       });
     }, 300);
     void tryAdopt().then((done) => {
-      if (done) clearInterval(interval);
+      if (done) {
+        clearInterval(interval);
+        if (!cancelled) setIsAdopting(false);
+      }
     });
     return () => {
       cancelled = true;
@@ -1761,6 +1814,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     ttsSectionIndex,
     ttsClientsInited,
     isTTSActive: ttsController !== null,
+    isAdopting,
     showIndicator,
     showBackToCurrentTTSLocation,
     timeoutOption,
